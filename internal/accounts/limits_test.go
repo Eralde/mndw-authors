@@ -1014,7 +1014,7 @@ func TestTheRefusalPageSaysWhenToTryAgainInTheLanguageOfTheRequest(t *testing.T)
 
 	resp, body := signUpFrom(t, env, "x@example.org", ipN(1))
 
-	for _, want := range []string{"Letters were already sent to this address", "spam", "try again in an hour", `value="x@example.org"`} {
+	for _, want := range []string{"Letters were already requested for this address", "spam", "try again in an hour", `value="x@example.org"`} {
 		if !strings.Contains(body, want) {
 			t.Errorf("the page must hold %q:\n%s", want, body)
 		}

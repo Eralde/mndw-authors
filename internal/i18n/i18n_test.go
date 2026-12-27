@@ -2,7 +2,11 @@ package i18n
 
 import (
 	"regexp"
+	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/eralde/mndw-authors/internal/mail"
 )
 
 var verbs = regexp.MustCompile(`%[-+# 0-9.]*[a-zA-Z%]`)
@@ -77,6 +81,33 @@ func TestMatch(t *testing.T) {
 	for header, want := range cases {
 		if got := Match(header); got != want {
 			t.Errorf("Match(%q) = %q, want %q", header, got, want)
+		}
+	}
+}
+
+func TestLetterSubjectsAreLongEnoughForTheProvider(t *testing.T) {
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for lang, texts := range c.texts {
+		found := 0
+
+		for key, text := range texts {
+			if !strings.HasPrefix(key, "letter.") || !strings.HasSuffix(key, ".subject") {
+				continue
+			}
+
+			found++
+
+			if n := utf8.RuneCountInString(text); n < mail.MinSubjectLength {
+				t.Errorf("%s %s: the subject has %d characters, the provider needs %d", lang, key, n, mail.MinSubjectLength)
+			}
+		}
+
+		if found == 0 {
+			t.Errorf("%s: no letter subject found; the test looks for the wrong keys", lang)
 		}
 	}
 }

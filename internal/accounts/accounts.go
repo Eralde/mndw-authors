@@ -152,36 +152,49 @@ func (s *Service) Register(site *web.Server) {
 // sendLater sends a letter after the answer went out, so that the time of the answer does not depend on whether a
 // letter is sent at all. The send has its own time limit. A failure is logged with the account id and never with the
 // address (a sender's error holds none). A letter with a daily budget (limited, not 0) is counted just before it is
-// sent and is not sent when the budget is used up.
+// sent and is not sent when the budget is used up; the count comes back when the letter surely did not leave.
 func (s *Service) sendLater(kind string, limited action, accountID int64, msg mail.Message) {
 	s.pending.Go(func() {
 		ctx, cancel := context.WithTimeout(s.background, s.letterTimeout)
 
 		defer cancel()
 
-		if limited != 0 && !s.mayStartLetter(ctx, kind, limited) {
-			return
+		var counted []held
+
+		if limited != 0 {
+			var ok bool
+
+			counted, ok = s.mayStartLetter(ctx, kind, limited)
+
+			if !ok {
+				return
+			}
 		}
 
 		if err := s.sender.Send(ctx, msg); err != nil {
 			s.log.Error("send a letter", "kind", kind, "account", accountID, "err", err)
+
+			// A provider that is down or refuses the key must not use up the day's budget: only a letter that may
+			// have left stays counted.
+			if !errors.Is(err, mail.ErrMaybeTaken) {
+				s.giveBack(ctx, counted, false)
+			}
 		}
 	})
 }
 
 // mayStartLetter counts a letter that the service really sends against the rules of limited (the whole service's
-// daily budget). A full counter or a counter that cannot be used means no letter; the log names the rule (the first
-// time in a window) and nothing is shown to the person. The count stays when the send then fails: the provider may
-// have taken the letter.
-func (s *Service) mayStartLetter(ctx context.Context, kind string, limited action) bool {
-	_, stopped, err := s.count(ctx, limited, "", "")
+// daily budget) and returns what it counted. A full counter or a counter that cannot be used means no letter; the log
+// names the rule (the first time in a window) and nothing is shown to the person.
+func (s *Service) mayStartLetter(ctx context.Context, kind string, limited action) ([]held, bool) {
+	counted, stopped, err := s.count(ctx, limited, "", "")
 	if err != nil {
 		s.log.Error("count a letter", "kind", kind, "err", err)
 
-		return false
+		return nil, false
 	}
 
-	return stopped == nil
+	return counted, stopped == nil
 }
 
 // Wait returns when every letter sent after an answer is finished, or when ctx ends: then the letters still running

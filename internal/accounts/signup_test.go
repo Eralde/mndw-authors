@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -241,6 +242,60 @@ func TestALetterThatCannotBeSentGivesOneAnswerAndLeavesNothing(t *testing.T) {
 
 	if resp, _ := signUp(t, env, "new@example.org"); resp.StatusCode != http.StatusAccepted {
 		t.Errorf("the person can try again: %d", resp.StatusCode)
+	}
+}
+
+func TestALetterThatMayHaveLeftKeepsItsLinkAndItsCount(t *testing.T) {
+	var (
+		firstLink string
+		failing   bool
+	)
+
+	env, _ := newEnv(t, testOptions{sender: func(real mail.Sender) mail.Sender {
+		return senderFunc(func(ctx context.Context, m mail.Message) error {
+			if !failing {
+				return real.Send(ctx, m)
+			}
+
+			if match := linkPattern.FindStringSubmatch(m.Text); match != nil && firstLink == "" {
+				firstLink = match[1]
+			}
+
+			return fmt.Errorf("the provider did not answer: %w", mail.ErrMaybeTaken)
+		})
+	}})
+
+	newAuthor(t, env, "known@example.org", "Known Person", "known-person")
+
+	failing = true
+
+	links := count(t, env, "SELECT COUNT(*) FROM signup_links")
+
+	newResp, newBody := signUp(t, env, "new@example.org")
+	knownResp, knownBody := signUp(t, env, "known@example.org")
+
+	if newResp.StatusCode != http.StatusServiceUnavailable || !strings.Contains(newBody, "not clear whether the letter left") {
+		t.Fatalf("a letter that may have left answers 503 with the page that says so: %d %q", newResp.StatusCode, newBody)
+	}
+
+	if answerOf(newResp, newBody) != answerOf(knownResp, knownBody) {
+		t.Error("the page must be the same for a new and for a known address")
+	}
+
+	if count(t, env, "SELECT COUNT(*) FROM signup_links") != links+2 {
+		t.Error("the link of a letter that may have left stays")
+	}
+
+	if resp, body := env.Do(t, http.MethodGet, "/create/"+firstLink, nil); resp.StatusCode != http.StatusOK || !strings.Contains(body, "<form") {
+		t.Errorf("the link in the letter that may have arrived must work: %d %q", resp.StatusCode, body)
+	}
+
+	for range 2 {
+		signUp(t, env, "new@example.org")
+	}
+
+	if resp, _ := signUp(t, env, "new@example.org"); resp.StatusCode != http.StatusTooManyRequests {
+		t.Errorf("the count stays, so the fourth request in the hour is refused: %d", resp.StatusCode)
 	}
 }
 

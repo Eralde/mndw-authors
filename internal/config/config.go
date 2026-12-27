@@ -8,7 +8,8 @@
 //     the process list, and the config file may be copied around or shown in a bug report;
 //  4. flags, which override the config file for the settings that have one.
 //
-// Config file keys: listen, base_url, data_dir, outbox_dir, mail_from, signup_open. Secrets file keys: MAIL_API_KEY.
+// Config file keys: listen, base_url, data_dir, outbox_dir, mail_from, mail_project_id, signup_open. Secrets file keys:
+// MAIL_API_KEY.
 // Flags: see Usage. The shutdown time and the request body cap are constants of the program, not settings.
 //
 // Development settings (a temporary database, letters written to a folder, plain http) need --dev, and --dev
@@ -58,6 +59,8 @@ type Settings struct {
 	OutboxDir string
 	// MailFrom is the sender address of every letter.
 	MailFrom string
+	// MailProjectID is the mail provider's project that letters belong to. It is not a secret.
+	MailProjectID string
 	// MailAPIKey is the mail provider's key.
 	MailAPIKey Secret
 	// SignupOpen allows new account requests. Development mode turns it on by default.
@@ -66,12 +69,13 @@ type Settings struct {
 
 // fileSettings is the config file. A pointer tells "not in the file" from a zero value.
 type fileSettings struct {
-	Listen     *string `json:"listen"`
-	BaseURL    *string `json:"base_url"`
-	DataDir    *string `json:"data_dir"`
-	OutboxDir  *string `json:"outbox_dir"`
-	MailFrom   *string `json:"mail_from"`
-	SignupOpen *bool   `json:"signup_open"`
+	Listen        *string `json:"listen"`
+	BaseURL       *string `json:"base_url"`
+	DataDir       *string `json:"data_dir"`
+	OutboxDir     *string `json:"outbox_dir"`
+	MailFrom      *string `json:"mail_from"`
+	MailProjectID *string `json:"mail_project_id"`
+	SignupOpen    *bool   `json:"signup_open"`
 }
 
 // newFlagSet builds the flag set for both Load and Usage.
@@ -193,6 +197,7 @@ func applyConfigFile(s *Settings, path string) (bool, error) {
 	setString(&s.DataDir, f.DataDir)
 	setString(&s.OutboxDir, f.OutboxDir)
 	setString(&s.MailFrom, f.MailFrom)
+	setString(&s.MailProjectID, f.MailProjectID)
 
 	if f.SignupOpen == nil {
 		return false, nil
@@ -249,6 +254,14 @@ func (s *Settings) finish() error {
 	}
 
 	if s.Dev {
+		if s.MailProjectID != "" {
+			add("mail_project_id: --dev writes letters to files and never sends mail; remove it from the config file")
+		}
+
+		if s.MailAPIKey.IsSet() {
+			add("MAIL_API_KEY: --dev writes letters to files and never sends mail; remove it from the secrets file")
+		}
+
 		if s.DataDir != "" {
 			abs, err := filepath.Abs(s.DataDir)
 			if err != nil {
@@ -278,12 +291,34 @@ func (s *Settings) finish() error {
 			add("outbox_dir: letters as files are a development setting and need --dev")
 		}
 
-		if s.SignupOpen {
-			add("signup_open: needs --dev: no mail provider is configured, so a letter could not leave the service")
-		}
+		s.checkMail(add)
 	}
 
 	return errors.Join(problems...)
+}
+
+// MailEnabled says whether letters go to the mail provider: the project id and the key are both set. Development
+// mode never has it; its letters are files.
+func (s *Settings) MailEnabled() bool {
+	return !s.Dev && s.MailProjectID != "" && s.MailAPIKey.IsSet()
+}
+
+// checkMail judges the mail settings of a production start. None of them is allowed (no letters: sign-up stays
+// closed and the reset page says it is not available); one without the other is a mistake that would look like
+// "no letters" at run time, so it stops the start.
+func (s *Settings) checkMail(add func(format string, args ...any)) {
+	switch {
+	case s.MailProjectID == "" && !s.MailAPIKey.IsSet():
+		if s.SignupOpen {
+			add("signup_open: needs mail: set mail_project_id in the config file and MAIL_API_KEY in the secrets file")
+		}
+	case s.MailProjectID == "":
+		add("mail_project_id: required when MAIL_API_KEY is set")
+	case !s.MailAPIKey.IsSet():
+		add("MAIL_API_KEY: required in the secrets file when mail_project_id is set")
+	case strings.TrimSpace(s.MailProjectID) != s.MailProjectID || strings.ContainsAny(s.MailProjectID, " \t\r\n"):
+		add("mail_project_id: must not hold spaces")
+	}
 }
 
 // checkListen requires host:port; in development the host must be a loopback address, because that mode

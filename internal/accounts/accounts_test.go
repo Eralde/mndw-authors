@@ -228,3 +228,11 @@ func queryString(t *testing.T, env *webtest.Env, query string) string {
 
 	return v.String
 }
+
+func TestTheProvidersTimeLimitEndsBeforeTheLetterLimit(t *testing.T) {
+	// The sign-up request waits for the letter under defaultLetterTimeout; the client must give up first, so that its
+	// own error, which says whether the letter may have left, is what the service sees.
+	if mail.DefaultScalewayTimeout >= defaultLetterTimeout {
+		t.Errorf("the provider's limit %s must be shorter than the letter's %s", mail.DefaultScalewayTimeout, defaultLetterTimeout)
+	}
+}

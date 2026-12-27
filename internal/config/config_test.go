@@ -47,7 +47,8 @@ func TestLoadOrder(t *testing.T) {
 		"listen": "127.0.0.1:9000",
 		"base_url": "https://from-file.example.org/",
 		"data_dir": "/var/lib/from-file",
-		"mail_from": "authors@example.org"
+		"mail_from": "authors@example.org",
+		"mail_project_id": "project-1"
 	}`, 0o644)
 	secretsPath := writeFile(t, "secrets.env", "# comment\n\nMAIL_API_KEY = "+secretValue+"\n", 0o600)
 
@@ -104,6 +105,12 @@ func TestLoadRefuses(t *testing.T) {
 	devInFile := writeFile(t, "config.json", `{"dev": true}`, 0o644)
 	signupOpenInProduction := writeFile(t, "open.json", `{"signup_open": true}`, 0o644)
 	secretInFile := writeFile(t, "config.json", `{"mail_api_key": "`+secretValue+`"}`, 0o644)
+	keyFile := writeFile(t, "secrets.env", "MAIL_API_KEY="+secretValue+"\n", 0o600)
+	quotedKey := writeFile(t, "secrets.env", `MAIL_API_KEY="`+secretValue+`"`+"\n", 0o600)
+	spacedKey := writeFile(t, "secrets.env", "MAIL_API_KEY="+secretValue+" "+secretValue+"\n", 0o600)
+	projectOnly := writeFile(t, "project.json", `{"mail_from": "authors@example.org", "mail_project_id": "project-1"}`, 0o644)
+	keyOnly := writeFile(t, "from.json", `{"mail_from": "authors@example.org"}`, 0o644)
+	spacedProject := writeFile(t, "spaced.json", `{"mail_from": "authors@example.org", "mail_project_id": "project 1"}`, 0o644)
 
 	cases := []struct {
 		name string
@@ -118,7 +125,14 @@ func TestLoadRefuses(t *testing.T) {
 		{"development on a public address", []string{"--dev", "--listen", "0.0.0.0:8080"}, "loopback"},
 		{"development on all interfaces", []string{"--dev", "--listen", ":8080"}, "loopback"},
 		{"--dev in the config file", append([]string{"--config", devInFile}, prod...), `unknown field "dev"`},
-		{"open sign-up without a mail sender", append([]string{"--config", signupOpenInProduction}, prod...), "signup_open"},
+		{"open sign-up without a mail sender", append([]string{"--config", signupOpenInProduction}, prod...), "signup_open: needs mail"},
+		{"a project id without a key", append([]string{"--config", projectOnly}, prod...), "MAIL_API_KEY: required"},
+		{"a key without a project id", append([]string{"--config", keyOnly, "--secrets", keyFile}, prod...), "mail_project_id: required"},
+		{"a project id with a space", append([]string{"--config", spacedProject, "--secrets", keyFile}, prod...), "mail_project_id: must not hold spaces"},
+		{"a mail key with --dev", []string{"--dev", "--secrets", keyFile}, "MAIL_API_KEY: --dev writes letters to files"},
+		{"a project id with --dev", []string{"--dev", "--config", projectOnly}, "mail_project_id: --dev writes letters to files"},
+		{"a quoted key", append([]string{"--secrets", quotedKey}, prod...), "line 1: MAIL_API_KEY must not hold quotes"},
+		{"a key with a space", append([]string{"--secrets", spacedKey}, prod...), "line 1: MAIL_API_KEY must not hold quotes"},
 		{"a secret in the config file", append([]string{"--config", secretInFile}, prod...), "unknown field"},
 		{"a secrets file the world can read", append([]string{"--secrets", worldReadable}, prod...), "chmod 600"},
 		{"a secrets file the group can read", append([]string{"--secrets", groupReadable}, prod...), "chmod 600"},
@@ -159,6 +173,43 @@ func TestLoadProductionAccepted(t *testing.T) {
 	if s.Dev || s.BaseURL != "https://authors.example.org" {
 		t.Errorf("unexpected settings: %+v", s)
 	}
+
+	if s.MailEnabled() || s.SignupOpen {
+		t.Errorf("without the mail settings the service starts with no letters and closed sign-up: %+v", s)
+	}
+}
+
+func TestLoadMail(t *testing.T) {
+	prod := []string{"--base-url", "https://authors.example.org", "--data-dir", "/var/lib/mndw-authors"}
+	both := writeFile(t, "both.json", `{"mail_from": "authors@example.org", "mail_project_id": "project-1", "signup_open": true}`, 0o644)
+	keyFile := writeFile(t, "secrets.env", "MAIL_API_KEY="+secretValue+"\n", 0o600)
+
+	s, err := Load(append([]string{"--config", both, "--secrets", keyFile}, prod...))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !s.MailEnabled() || !s.SignupOpen || s.MailProjectID != "project-1" || s.MailAPIKey.Reveal() != secretValue {
+		t.Errorf("a project id and a key must turn the provider on and allow open sign-up: %+v", s)
+	}
+
+	s, err = Load([]string{"--dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if s.MailEnabled() {
+		t.Error("development letters are files, never the provider")
+	}
+}
+
+func TestDevRefusalNamesOnlyTheSettingThatIsSet(t *testing.T) {
+	keyFile := writeFile(t, "secrets.env", "MAIL_API_KEY="+secretValue+"\n", 0o600)
+
+	_, err := Load([]string{"--dev", "--secrets", keyFile})
+	if err == nil || strings.Contains(err.Error(), "mail_project_id") {
+		t.Errorf("the refusal names the key only: %v", err)
+	}
 }
 
 func TestLoadHelp(t *testing.T) {
@@ -184,7 +235,11 @@ func TestSecretIsNeverPrinted(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// A holder with an unexported field: fmt cannot call the methods of the secret there.
+	holder := struct{ key Secret }{NewSecret(secretValue)}
+
 	outputs := []string{
+		fmt.Sprintf("%v %+v %#v", holder, holder, &holder),
 		fmt.Sprintf("%v", s),
 		fmt.Sprintf("%+v", s),
 		fmt.Sprintf("%#v", s),

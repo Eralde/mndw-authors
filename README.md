@@ -8,13 +8,13 @@ signs with mndw's own command.
 
 **State: in development.** The service has settings, the SQLite store with its migrations, the web layer (security
 headers, request log, error pages, CSRF checks, `/healthz`), the development mail outbox, the English and Russian text
-catalog, and accounts: sign-up, login and sessions. There are no plugins or builds yet, and
+catalog, letters through a mail provider, and accounts: sign-up, login and sessions. There are no plugins or builds yet, and
 nothing to install or deploy; the rest of this page describes what the service is meant to be.
 
 To try it, run `go run ./cmd/mndw-authors --dev` and open <http://127.0.0.1:8080/>. Development mode uses a temporary
 database, opens sign-up and writes letters to files (the link of the sign-up letter is in the `.eml` file; the log names the
 folder). Without `--dev` the service needs a data folder, an https address and a config file (`internal/config` lists
-the settings), and sign-up stays closed: the service has no mail provider, so a letter could not leave it.
+the settings), and sign-up stays closed until the mail settings below are set.
 
 The session cookie is `__Host-session` with `Secure`, also in development. By the browsers' documentation,
 Chromium and Firefox take a `Secure` cookie from a loopback address over plain http and Safari does not send it
@@ -56,8 +56,8 @@ A reset request is counted when it is made, whether or not an account uses the a
 about accounts. The reset letter itself is counted after the answer, when it is really sent, and only for an address
 with an account: requests for made-up addresses use none of the 100 a day. When that budget is full the letter is not
 sent, the person sees the usual page, and the log names the rule. The reset limit by address has no daily part: a
-window must not be longer than the hour the link in a letter works, so that a person who is refused always has a live
-link in the mailbox. The counters are kept in the database, so a restart does not clear them.
+window must not be longer than the hour the link in a letter works, so that a person who is refused has a live
+link in the mailbox, if the letters went out. The counters are kept in the database, so a restart does not clear them.
 
 **Behind a reverse proxy** the service sees every visitor as the proxy's loopback address, so it takes the client
 address from the last entry of `X-Forwarded-For`, and only from a loopback peer. The proxy must set that header
@@ -83,11 +83,123 @@ is used, then all end), and the page behind it sets the new password. A reset en
 does not sign anyone in: a sign-in needs the password, and later the second proof that administrators will have. A
 signed-in author changes the password on the account page with the current one; the other sessions end and the
 reset links end. Both ways send a letter to the address that says the password was changed. It holds no link that
-acts. A reset needs a mail sender, which the service has only in development mode for now: without one the page says
-that reset is not available.
+acts. A reset needs letters: when the service has no mail settings (see "Letters" below) the page says that reset is not
+available.
 
 What is stored for it: a reset link is a SHA-256 of a random token, the account's number and the end of its hour. A
 request for an address that no account uses stores the same row with no account and nothing about the address.
+
+## Letters
+
+The service sends its letters (the sign-up link, the reset link, the "password changed" notice) through the
+[Transactional Email API of Scaleway](https://www.scaleway.com/en/docs/transactional-email/): one HTTPS request per
+letter, plain text, no HTML, no tracking. The region is fixed (Paris, `fr-par`). In development mode the letters are
+files instead and the provider is never contacted.
+
+### Setting it up
+
+At the provider (once):
+
+1. Create a project for the service and note its project id.
+2. Add the domain of the sender address to Transactional Email (region Paris), put the DNS records the console shows
+   (SPF, DKIM, MX, DMARC) at your DNS host, and wait until the domain shows as verified. The domain of `mail_from` must
+   be exactly that domain.
+3. Create an IAM application, a policy for it that allows sending e-mail through the API and nothing else, limited to
+   this one project, and an API key for the application. Do not use the key of an owner of the organization. Check the
+   name of the permission set in the console. The secret key is shown once.
+
+On the server, the config file (JSON, passed as `--config`) gets two settings next to `mail_from`:
+
+```json
+{
+  "mail_from": "Plugin repository <noreply@your-domain.example>",
+  "mail_project_id": "<project id>"
+}
+```
+
+The secrets file (passed as `--secrets`) holds the key as one `KEY=VALUE` line: no quotes, no spaces, no other text.
+Its mode must be `0600`, or the service refuses to start (`chmod 600 <file>`):
+
+```text
+MAIL_API_KEY=<secret key>
+```
+
+```sh
+mndw-authors --config <config file> --secrets <secrets file> --data-dir <data folder> --base-url https://<your host>
+```
+
+Which settings do what:
+
+| Setting | Where | What |
+| --- | --- | --- |
+| `mail_from` | config file | the sender, `Name <address>` |
+| `mail_project_id` | config file | the provider's project that the letters belong to; not a secret |
+| `MAIL_API_KEY` | secrets file | the secret key of the API key; never printed or logged |
+
+- With both `mail_project_id` and `MAIL_API_KEY` the service sends letters, and `signup_open: true` is allowed.
+- With neither, the service still starts, but sends no letter: `signup_open: true` is refused, so sign-up stays
+  closed, the reset page says that it is not available, and the log says so once at the start. Setting only one of the
+  two is refused, because it would look like "no letters" later.
+- With `--dev`, a project id or a key is refused: development letters are files, and a copied production secrets file
+  must not send mail from a laptop.
+
+To rotate the key: create a second key, replace `MAIL_API_KEY`, restart the service, delete the first key.
+
+To send one trial letter with the same key (the key goes in through standard input, so that it does not show in the
+process list; fill in the values in `<...>` yourself):
+
+```sh
+. <secrets file>
+printf 'header = "X-Auth-Token: %s"\n' "$MAIL_API_KEY" | curl --config - --fail-with-body -sS -X POST \
+  https://api.scaleway.com/transactional-email/v1alpha1/regions/fr-par/emails \
+  -H 'Content-Type: application/json' \
+  -d '{"from":{"email":"<mail_from address>"},"to":[{"email":"<your address>"}],"subject":"Trial letter from the service","text":"Trial.","project_id":"<project id>"}'
+```
+
+A good answer holds `"emails":[{"id":"...`. An answer "permission denied" means the key, its rights or the project id
+are wrong; "invalid arguments" is usually a sender domain that is not verified yet.
+
+### What a visitor sees and what the limits do
+
+Sending waits for the provider's answer. A sign-up sends its letter while the visitor waits, so a slow provider shows as
+a slow page. The client gives up after 20 seconds in total and retries once only when no connection could be made (then
+surely no letter left); it never retries after a timeout or an answer, because the provider may have taken the letter.
+
+| What happened | Sign-up page | Counts and link | Reset |
+| --- | --- | --- | --- |
+| the provider took the letter | "A letter is on its way ..." | stay | the same page |
+| surely no letter left (no connection, a refused key or message, a quota) | "The sign-up did not work this time and nothing was saved. Try again later." (503) | taken back, the link is removed | the same page as always; only the log says why; the day's count of reset letters is taken back |
+| it is not known (a timeout, a server failure, a broken or unreadable answer) | "It is not clear whether the letter left. If none arrives in a few minutes, check your spam folder and try again." (503) | stay, the link works | the same page; the count stays |
+
+A visitor who asks again and again while the provider is slow is stopped by the same limits as always, because the
+counts stay. The reset limit by address (3 an hour) is not given back even when no letter left: only known addresses
+would get it back, which would show who has an account; the person waits out the hour.
+
+The log names the failure and never the address or the text of a letter. The provider's own words are not printed, only
+the status and the error type, for example `the mail provider refused the key, its rights or the project id (HTTP 403,
+permissions_denied)`, `the mail provider's quota is used up (HTTP 429)`, `the mail provider refused the message (HTTP
+400, invalid_arguments)`; a failure after which the letter may have left says so (`the letter may have been accepted`).
+
+The provider accepts a letter first and delivers it later, so a success only means "a letter is on its way"; the pages
+say no more than that. The log line `the mail provider took a letter` carries the provider's id of the letter, with
+which a person who has access to the provider's console can find the letter, its address and its delivery status. The
+id and the account number are all the log holds; how long the log is kept is up to whoever runs the service.
+
+### What the provider receives and keeps
+
+Per letter the provider receives the sender, the recipient's address, the subject, the text (with the one-time link in
+it), the project id and the IP address of the server. By its published privacy page:
+
+- the content of a letter is kept only while it is processed: until the recipient's server accepts it, the first hard
+  bounce, or 36 hours of failed tries; a letter marked as spam 72 hours, a letter held by a blocked domain 15 days; an
+  encrypted backup 7 days. A link in a letter can therefore live at the provider for up to 15 days after it expired;
+- the sending data is kept as long as the sending domain is active at the provider: both addresses, the subject, the IP
+  address that sent the letter, the status and times, each delivery try with the other server's answer, the
+  provider's own ids, and its logs and bounce and complaint records. The provider plans to shorten this from 2027. A
+  person's records can be deleted on request through its support;
+- data stays in France and the EU; letters are scanned for spam and malware, not tracked, not changed and not used for
+  training or profiling;
+- once the recipient's server has accepted a letter, it is out of the provider's hands.
 
 ## What it is not
 

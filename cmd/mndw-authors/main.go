@@ -90,7 +90,7 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 		logger.Warn("development mode: plain http, letters are written to files, the database is not kept unless --data-dir is set")
 	}
 
-	sender, err := prepareOutbox(settings, dataDir, logger)
+	sender, err := prepareSender(settings, dataDir, logger)
 	if err != nil {
 		return err
 	}
@@ -174,9 +174,26 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 	return err
 }
 
-// prepareOutbox returns the development sender; production mail is added when a provider is chosen.
-func prepareOutbox(settings config.Settings, dataDir string, logger *slog.Logger) (mail.Sender, error) {
+// prepareSender returns the sender of letters: files in development, the mail provider when it is set up, and none
+// otherwise. With none, sign-up is closed (the settings refuse it open) and the reset page says it is not available.
+func prepareSender(settings config.Settings, dataDir string, logger *slog.Logger) (mail.Sender, error) {
+	if settings.MailEnabled() {
+		sender, err := mail.NewScaleway(mail.ScalewayOptions{
+			From:      settings.MailFrom,
+			ProjectID: settings.MailProjectID,
+			APIKey:    settings.MailAPIKey,
+			Logger:    logger,
+		})
+		if err != nil {
+			return nil, err
+		}
+
+		return sender, nil
+	}
+
 	if !settings.Dev {
+		logger.Warn("no mail provider is set up (mail_project_id and MAIL_API_KEY): no letters are sent, sign-up is closed and password reset is not available")
+
 		return nil, nil
 	}
 

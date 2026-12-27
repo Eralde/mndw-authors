@@ -3,6 +3,7 @@ package accounts
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -437,6 +438,37 @@ func TestAFullResetLetterBudgetSendsNothingAndShowsOnlyInTheLog(t *testing.T) {
 
 	if len(env.Letters(t)) != 3 {
 		t.Errorf("a new day sends the letter again: %d letters", len(env.Letters(t)))
+	}
+}
+
+func TestAResetLetterThatSurelyDidNotLeaveGivesItsDailyCountBack(t *testing.T) {
+	var failure error
+
+	env, service := newResetEnv(t, testOptions{sender: func(real mail.Sender) mail.Sender {
+		return senderFunc(func(ctx context.Context, m mail.Message) error {
+			if failure == nil {
+				return real.Send(ctx, m)
+			}
+
+			return failure
+		})
+	}})
+
+	for i, tc := range []struct {
+		err  error
+		want int
+	}{
+		{errors.New("the provider refused the key"), 0},
+		{fmt.Errorf("the provider failed: %w", mail.ErrMaybeTaken), 1},
+	} {
+		failure = tc.err
+
+		resetFrom(t, env, "ann@example.org", ipN(i+1))
+		waitLetters(t, service)
+
+		if n := count(t, env, "SELECT COALESCE(SUM(count), 0) FROM request_limits WHERE rule = 'reset-letters-service-day'"); n != tc.want {
+			t.Errorf("after %q the budget must hold %d, got %d", tc.err, tc.want, n)
+		}
 	}
 }
 

@@ -18,9 +18,16 @@ type Message struct {
 	Text    string
 }
 
+// ErrMaybeTaken marks an error of Send after which the letter may still arrive: the request left and the answer is
+// missing, cut, broken or a server failure. A caller must not treat such a letter as unsent (no taking back a link or a
+// count), because that lets a person ask again and again while letters pile up.
+var ErrMaybeTaken = errors.New("the letter may have been accepted")
+
 // Sender delivers a letter. The error of Send is logged, so it must never contain the recipient's address (providers
 // often repeat it in their answers: a client wraps or replaces such text). Send must return when ctx ends: the service
 // waits for the letters that go out after an answer, and a sender that ignores its context holds up the shutdown.
+// Send wraps ErrMaybeTaken in every error after which the letter may have left; an error without it (a local check,
+// no connection, a refusal in the 4xx range) means that surely no letter left.
 type Sender interface {
 	Send(ctx context.Context, m Message) error
 }

@@ -156,6 +156,17 @@ func (s *Service) postSignup(w http.ResponseWriter, r *http.Request) {
 
 	cancelSend()
 
+	if errors.Is(err, mail.ErrMaybeTaken) {
+		s.log.Error("send a sign-up letter: it is not known whether it left", "err", err)
+
+		// The provider may have taken the letter, so its link works and its count stays: taking them back would let
+		// a person ask again and again while letters pile up, and would leave a dead link in the first one. The page is
+		// the same for a new and for a known address.
+		s.render(w, r, http.StatusServiceUnavailable, "signup", "signup.title", signupData{MessageKey: "signup.uncertain"})
+
+		return
+	}
+
 	if err != nil {
 		s.log.Error("send a sign-up letter", "err", err)
 

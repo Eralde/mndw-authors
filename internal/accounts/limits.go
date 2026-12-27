@@ -92,8 +92,10 @@ const (
 //   - reset by address and by client: the same as sign-up, for the letters that a reset sends. A reset for an
 //     address that no account uses sends nothing but counts the same, so the limit tells nothing about accounts.
 //     The address is counted by its spelling, with no hour-to-day stream: the window must not be longer than the
-//     life of the link (one hour), so that a person who is refused always has a live link from an earlier request
-//     in the mailbox; a longer window would let a stranger lock the owner out of the reset for a day.
+//     life of the link (one hour), so that a person who is refused has a live link from an earlier request
+//     in the mailbox, if those letters went out (with a mail provider that fails they did not, and the person
+//     waits out the hour: the count is not given back, because only known addresses would get it back and that would
+//     show which addresses have an account); a longer window would let a stranger lock the owner out of the reset for a day.
 //   - set a password behind a reset link, by client: one client cannot keep the hash slots busy through a link.
 //   - change by address (the account's own) and by client: someone who holds a stolen session cannot guess the
 //     current password.

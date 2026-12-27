@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"unicode"
 )
 
 // decodeStrict reads one JSON object and refuses unknown keys, so a misspelled setting, a development switch
@@ -78,7 +79,15 @@ func parseSecrets(data []byte) (map[string]string, error) {
 			return nil, fmt.Errorf("line %d: %s is set twice", i+1, key)
 		}
 
-		values[key] = strings.TrimSpace(value)
+		value = strings.TrimSpace(value)
+
+		// Quotes would stay part of the key (this is no shell) and every letter would fail with a refusal that looks
+		// like a wrong key. The line is not shown: it holds the key.
+		if strings.ContainsFunc(value, func(r rune) bool { return r == '"' || r == '\'' || unicode.IsSpace(r) || unicode.IsControl(r) }) {
+			return nil, fmt.Errorf("line %d: %s must not hold quotes, spaces or control characters", i+1, key)
+		}
+
+		values[key] = value
 	}
 
 	return values, nil

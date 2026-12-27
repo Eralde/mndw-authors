@@ -3,11 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/eralde/mndw-authors/internal/config"
+	"github.com/eralde/mndw-authors/internal/mail"
 )
 
 func TestDevServiceServesAndStopsCleanly(t *testing.T) {
@@ -97,5 +101,60 @@ func TestHelpPrintsTheFlags(t *testing.T) {
 
 	if c := run(context.Background(), []string{"--help"}, &stdout, &bytes.Buffer{}, nil); c != 0 || !strings.Contains(stdout.String(), "--dev") {
 		t.Errorf("want exit 0 and the flag list, got %d %q", c, stdout.String())
+	}
+}
+
+func TestPrepareSender(t *testing.T) {
+	const from = "authors@example.org"
+
+	mailSettings := config.Settings{
+		MailFrom:      from,
+		MailProjectID: "project-1",
+		MailAPIKey:    config.NewSecret("key-1"),
+	}
+	noMail := config.Settings{MailFrom: from}
+	development := config.Settings{Dev: true, MailFrom: from}
+
+	cases := []struct {
+		name     string
+		settings config.Settings
+		wantType string
+		wantWarn bool
+	}{
+		{"the provider", mailSettings, "*mail.Scaleway", false},
+		{"files in development", development, "*mail.Outbox", false},
+		{"no letters without the settings", noMail, "<nil>", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logged bytes.Buffer
+
+			sender, err := prepareSender(tc.settings, t.TempDir(), slog.New(slog.NewTextHandler(&logged, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got := "<nil>"
+
+			switch sender.(type) {
+			case *mail.Scaleway:
+				got = "*mail.Scaleway"
+			case *mail.Outbox:
+				got = "*mail.Outbox"
+			}
+
+			if got != tc.wantType || (sender == nil) != (tc.wantType == "<nil>") {
+				t.Errorf("want %s, got %T", tc.wantType, sender)
+			}
+
+			if warned := strings.Contains(logged.String(), "no mail provider is set up"); warned != tc.wantWarn {
+				t.Errorf("the warning that no letters are sent: want %v, log %q", tc.wantWarn, logged.String())
+			}
+
+			if strings.Contains(logged.String(), "key-1") {
+				t.Errorf("the log shows the key: %q", logged.String())
+			}
+		})
 	}
 }
