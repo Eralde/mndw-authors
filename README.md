@@ -21,6 +21,44 @@ Chromium and Firefox take a `Secure` cookie from a loopback address over plain h
 back; this has been checked with curl only and not yet in a browser, so sign-in over plain http in Safari is
 expected not to work and in Chromium and Firefox expected to work.
 
+## Limits on letters and sign-in attempts
+
+So that the service cannot be used to flood a mailbox, to guess passwords or to keep every password hash busy, these
+are limited. Each limit counts in a fixed window that starts with the first request; the table is in
+`internal/accounts/limits.go`.
+
+| What | Counted by | Limit |
+| --- | --- | --- |
+| a sign-up letter | e-mail address | 3 per hour, 6 per 24 hours |
+| a sign-up letter | client address | 10 per hour, 30 per 24 hours |
+| a sign-up letter | the whole service | 200 per 24 hours |
+| a sign-in attempt | e-mail address and client address | 10 per 15 minutes |
+| a sign-in attempt | client address | 50 per 15 minutes |
+| a sign-in attempt | e-mail address | 100 per 24 hours |
+| creating an account behind a link | client address | 30 per hour |
+
+A refused request gets a 429 page that says when to try again, sends no letter and costs no password hash. Only wrong
+passwords are counted: a sign-in with the right password gives its own count back. A limit that is full still refuses
+the right password, so a stranger who guesses wrongly at an address can keep its owner from signing in until the
+window ends. The counters are kept in the database, so a restart does not clear them.
+
+**What is not limited:** right passwords. A client that holds an account can sign in as often as the password hash
+slots allow, and while it does, other people may get the "busy" page.
+
+**Behind a reverse proxy** the service sees every visitor as the proxy's loopback address, so it takes the client
+address from the last entry of `X-Forwarded-For`, and only from a loopback peer. The proxy must set that header
+itself and must not pass on the header the visitor sent (Caddy's `reverse_proxy` does this unless `trusted_proxies` is
+set). A proxy that sets no readable header makes all visitors one client: the limits then stop everybody together, and
+the service logs one warning. IPv6 clients count by their /64.
+
+For the two sign-up rules by address, `name+tag@example.org` counts as `name@example.org`, so tagged variants of one
+mailbox share its limit; the letter still goes to the address as typed. Sign-in rules count the address as it is.
+
+What is stored for the limits: the e-mail address as typed at sign-up or at login (in lower case; at sign-up without a
+`+tag` part) and the client address, in the database, until the window ends (at most 24 hours); an expired row is
+deleted at the next counted request or at the next start, so it can stay a little longer. An address that is not valid
+is not stored.
+
 ## What it is not
 
 - It is not part of mndw and mndw does not depend on it. A Keenetic device never talks to this service; devices read

@@ -27,8 +27,12 @@ import (
 	"github.com/eralde/mndw-authors/internal/web"
 )
 
-// linkLifetime is how long the link in a sign-up letter can be used.
-const linkLifetime = 24 * time.Hour
+const (
+	// linkLifetime is how long the link in a sign-up letter can be used.
+	linkLifetime = 24 * time.Hour
+	// defaultLetterTimeout is how long one letter may take to send.
+	defaultLetterTimeout = 30 * time.Second
+)
 
 // Options is what the service needs from outside.
 type Options struct {
@@ -43,6 +47,8 @@ type Options struct {
 	SignupOpen bool
 	// Password sets the password hash parameters; zero values take the production defaults. Tests pass cheap ones.
 	Password PasswordConfig
+	// LetterTimeout is how long one letter may take to send; zero takes 30 s.
+	LetterTimeout time.Duration
 }
 
 // Service owns the account pages and their database operations.
@@ -58,6 +64,8 @@ type Service struct {
 	// dummyHash is checked when a login names no usable account, so that an unknown address costs the same hash.
 	dummyHash string
 	site      *web.Server
+	// letterTimeout bounds the sending of one letter.
+	letterTimeout time.Duration
 }
 
 // New builds the service.
@@ -80,6 +88,12 @@ func New(opts Options) (*Service, error) {
 		return nil, err
 	}
 
+	letterTimeout := opts.LetterTimeout
+
+	if letterTimeout <= 0 {
+		letterTimeout = defaultLetterTimeout
+	}
+
 	svc := &Service{
 		db:         opts.Store,
 		clock:      opts.Clock,
@@ -90,9 +104,15 @@ func New(opts Options) (*Service, error) {
 		signupOpen: opts.SignupOpen,
 		passwords:  passwords,
 		dummyHash:  dummyHash,
+
+		letterTimeout: letterTimeout,
 	}
 
 	if err = svc.deleteExpiredLinks(context.Background()); err != nil {
+		return nil, err
+	}
+
+	if err = svc.deleteExpiredLimits(context.Background()); err != nil {
 		return nil, err
 	}
 

@@ -17,6 +17,8 @@ type loginData struct {
 	Next        string
 	Failed      bool
 	Unavailable bool
+	MessageKey  string
+	WaitKey     string
 }
 
 type loginRecord struct {
@@ -38,9 +40,36 @@ func (s *Service) postLogin(w http.ResponseWriter, r *http.Request) {
 	data := loginData{Next: localPath(r.PostForm.Get("next"))}
 	password := r.PostForm.Get("password")
 
-	record, found, err := s.findLogin(r.Context(), r.PostForm.Get("email"))
+	// An address that is not valid has no key and counts for the client alone.
+	var emailKey string
+
+	if _, key, keyErr := normalizeEmail(r.PostForm.Get("email")); keyErr == nil {
+		emailKey = key
+	}
+
+	// Counted before the lookup and the hash, for an unknown address as for a known one, and taken back below
+	// when the password turns out right or no password was checked.
+	counted, stopped, err := s.count(r.Context(), actionLogin, emailKey, web.ClientIP(r))
+	if err != nil {
+		s.log.Error("count a login", "err", err)
+		web.Error(w, r, http.StatusInternalServerError)
+
+		return
+	}
+
+	if stopped != nil {
+		data.MessageKey, data.WaitKey = stopped.message, waitKey(stopped.wait)
+
+		stopped.retryAfter(w)
+		s.render(w, r, http.StatusTooManyRequests, "login", "login.title", data)
+
+		return
+	}
+
+	record, found, err := s.findLogin(r.Context(), emailKey)
 	if err != nil {
 		s.log.Error("look up a login", "err", err)
+		s.giveBack(r.Context(), counted, false)
 		web.Error(w, r, http.StatusInternalServerError)
 
 		return
@@ -61,6 +90,7 @@ func (s *Service) postLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err != nil {
+		s.giveBack(r.Context(), counted, false)
 		s.loginHashFailed(w, r, data, err)
 
 		return
@@ -73,6 +103,8 @@ func (s *Service) postLogin(w http.ResponseWriter, r *http.Request) {
 
 		return
 	}
+
+	s.giveBack(r.Context(), counted, true)
 
 	if outdated {
 		// The password was right, so the person is let in even when the renewal found no free slot or failed: the old
@@ -120,15 +152,15 @@ func (s *Service) loginHashFailed(w http.ResponseWriter, r *http.Request, data l
 	web.Error(w, r, http.StatusInternalServerError)
 }
 
-func (s *Service) findLogin(ctx context.Context, rawEmail string) (loginRecord, bool, error) {
-	_, key, err := normalizeEmail(rawEmail)
-	if err != nil {
+// findLogin looks an account up by the key of its address; no key (the address was not valid) finds none.
+func (s *Service) findLogin(ctx context.Context, key string) (loginRecord, bool, error) {
+	if key == "" {
 		return loginRecord{}, false, nil
 	}
 
 	var record loginRecord
 
-	err = s.db.DB().QueryRowContext(
+	err := s.db.DB().QueryRowContext(
 		ctx,
 		"SELECT id, password_hash FROM accounts WHERE email_key = ?",
 		key,

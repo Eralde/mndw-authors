@@ -24,8 +24,10 @@ var errNotAnAddress = errors.New("not an e-mail address")
 type signupData struct {
 	Email      string
 	MessageKey string
-	Closed     bool
-	Done       bool
+	// WaitKey is the text of how long to wait, for a refusal that names a time.
+	WaitKey string
+	Closed  bool
+	Done    bool
 }
 
 // maxAddressLength is the longest address of the mail standards (RFC 5321).
@@ -108,9 +110,28 @@ func (s *Service) postSignup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Counted before anything is stored or sent, in one step, so that parallel requests cannot pass together.
+	counted, stopped, err := s.count(r.Context(), actionSignup, key, web.ClientIP(r))
+	if err != nil {
+		s.log.Error("count a sign-up", "err", err)
+		s.signupUnavailable(w, r)
+
+		return
+	}
+
+	if stopped != nil {
+		form.MessageKey, form.WaitKey = stopped.message, waitKey(stopped.wait)
+
+		stopped.retryAfter(w)
+		s.render(w, r, http.StatusTooManyRequests, "signup", "signup.title", form)
+
+		return
+	}
+
 	token, err := randomToken()
 	if err != nil {
 		s.log.Error("make a link token", "err", err)
+		s.giveBack(r.Context(), counted, false)
 		s.signupUnavailable(w, r)
 
 		return
@@ -121,12 +142,21 @@ func (s *Service) postSignup(w http.ResponseWriter, r *http.Request) {
 	known, err := s.storeLink(r.Context(), address, key, tokenHash)
 	if err != nil {
 		s.log.Error("store a sign-up link", "err", err)
+		s.giveBack(r.Context(), counted, false)
 		s.signupUnavailable(w, r)
 
 		return
 	}
 
-	if err = s.sender.Send(r.Context(), s.signupLetter(r, address, known, token)); err != nil {
+	// The letter has a time limit of its own and does not end with the request: a visitor who hangs up after the
+	// provider took the letter must not make it count as unsent and give the attempt back.
+	sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(r.Context()), s.letterTimeout)
+
+	err = s.sender.Send(sendCtx, s.signupLetter(r, address, known, token))
+
+	cancelSend()
+
+	if err != nil {
 		s.log.Error("send a sign-up letter", "err", err)
 
 		// A letter that never left leaves nothing behind, for a known address as for a new one.
@@ -134,6 +164,8 @@ func (s *Service) postSignup(w http.ResponseWriter, r *http.Request) {
 			s.log.Error("remove the link of a letter that was not sent", "err", delErr)
 		}
 
+		// No letter left, so none is counted.
+		s.giveBack(r.Context(), counted, false)
 		s.signupUnavailable(w, r)
 
 		return

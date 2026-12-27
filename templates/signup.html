@@ -6,7 +6,7 @@
 {{else}}
 <p>{{.T "signup.lead"}}</p>
 <p>{{.T "signup.email_rule"}}</p>
-{{if .Data.MessageKey}}<p class="notice">{{.T .Data.MessageKey}}</p>{{end}}
+{{if .Data.MessageKey}}<p class="notice">{{.Notice .Data.MessageKey .Data.WaitKey}}</p>{{end}}
 <form method="post" action="/signup">
 {{if .CSRF}}<input type="hidden" name="csrf_token" value="{{.CSRF}}">{{end}}
 <label>{{.T "signup.email"}} <input type="email" name="email" value="{{.Data.Email}}" required autocomplete="email"></label>

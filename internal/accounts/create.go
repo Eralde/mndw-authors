@@ -36,6 +36,7 @@ type createData struct {
 	DisplayName string
 	AuthorID    string
 	MessageKey  string
+	WaitKey     string
 	Valid       bool
 	Closed      bool
 }
@@ -137,8 +138,27 @@ func (s *Service) postCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Counted once the input is fine and a hash is next: a dead link and a bad form cost no hash and no count.
+	counted, stopped, err := s.count(r.Context(), actionCreate, "", web.ClientIP(r))
+	if err != nil {
+		s.log.Error("count an account creation", "err", err)
+		s.createFailed(w, r, http.StatusInternalServerError, form, "create.unavailable")
+
+		return
+	}
+
+	if stopped != nil {
+		form.WaitKey = waitKey(stopped.wait)
+
+		stopped.retryAfter(w)
+		s.createFailed(w, r, http.StatusTooManyRequests, form, stopped.message)
+
+		return
+	}
+
 	passwordHash, err := s.passwords.hash(r.Context(), password)
 	if errors.Is(err, errHashBusy) {
+		s.giveBack(r.Context(), counted, false)
 		w.Header().Set("Retry-After", "5")
 		s.createFailed(w, r, http.StatusServiceUnavailable, form, "create.busy")
 
@@ -147,6 +167,7 @@ func (s *Service) postCreate(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		s.log.Error("hash a password", "err", err)
+		s.giveBack(r.Context(), counted, false)
 		s.createFailed(w, r, http.StatusInternalServerError, form, "create.unavailable")
 
 		return

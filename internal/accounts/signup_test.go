@@ -118,6 +118,9 @@ func TestSignupAnswersNewKnownAndRepeatedAddressesTheSame(t *testing.T) {
 	} {
 		before := count(t, env, "SELECT COUNT(*) FROM signup_links")
 
+		// Spaced so that no limit is reached: this test is about the answer, not the limits.
+		env.Clock.Advance(21 * time.Minute)
+
 		resp, body := signUp(t, env, email)
 
 		if got := answerOf(resp, body); got != want {

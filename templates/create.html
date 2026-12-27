@@ -4,7 +4,7 @@
 {{else if .Data.Valid}}
 <p>{{.T "create.address" .Data.Email}}</p>
 <p>{{.T "create.public_notice"}}</p>
-{{if .Data.MessageKey}}<p class="notice">{{.T .Data.MessageKey}}</p>{{end}}
+{{if .Data.MessageKey}}<p class="notice">{{.Notice .Data.MessageKey .Data.WaitKey}}</p>{{end}}
 <form method="post" action="/create/{{.Data.Token}}">
 {{if .CSRF}}<input type="hidden" name="csrf_token" value="{{.CSRF}}">{{end}}
 <label>{{.T "create.display_name"}} <input name="display_name" value="{{.Data.DisplayName}}" maxlength="100" required autocomplete="name"></label>

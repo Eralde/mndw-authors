@@ -30,6 +30,16 @@ func (p *Page) T(key string, args ...any) string {
 	return p.tr.T(key, args...)
 }
 
+// Notice returns the text of a message key, with the words for a time to wait filled in when waitKey is set. Pages that
+// refuse a request because of a limit show it.
+func (p *Page) Notice(key, waitKey string) string {
+	if waitKey == "" {
+		return p.tr.T(key)
+	}
+
+	return p.tr.T(key, p.tr.T(waitKey))
+}
+
 func (s *Server) translator(r *http.Request) *i18n.Translator {
 	return s.cfg.Catalog.Translator(i18n.Match(r.Header.Get("Accept-Language")))
 }

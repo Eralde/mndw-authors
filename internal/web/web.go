@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/eralde/mndw-authors/internal/i18n"
@@ -76,6 +77,8 @@ type Server struct {
 	mux         *http.ServeMux
 	pages       map[string]*template.Template
 	crossOrigin *http.CrossOriginProtection
+	// proxyWarning makes the warning about a missing X-Forwarded-For header appear once, not once per request.
+	proxyWarning sync.Once
 }
 
 // New builds the server with the routes of the skeleton: the start page, /healthz and /static/.
