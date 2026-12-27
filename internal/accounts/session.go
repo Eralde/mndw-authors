@@ -33,9 +33,14 @@ func lifetimes(admin bool) (time.Duration, time.Duration) {
 	return authorIdleLifetime, authorAbsoluteLifetime
 }
 
+// errPasswordChanged means the password of the account is not the one that was checked: a reset or a change replaced
+// it while the request ran.
+var errPasswordChanged = errors.New("the password changed meanwhile")
+
 // createSession stores a session under a new random id and returns the id for the cookie. Expired sessions are
-// deleted here, at login, so no timer is needed.
-func (s *Service) createSession(ctx context.Context, accountID int64) (string, error) {
+// deleted here, at login, so no timer is needed. With onlyIfHash the session is stored only while the account still
+// holds that password hash, in the same statement.
+func (s *Service) createSession(ctx context.Context, accountID int64, onlyIfHash string) (string, error) {
 	id, err := randomToken()
 	if err != nil {
 		return "", err
@@ -56,17 +61,25 @@ func (s *Service) createSession(ctx context.Context, accountID int64) (string, e
 		return "", err
 	}
 
-	_, err = s.db.DB().ExecContext(
+	result, err := s.db.DB().ExecContext(
 		ctx,
-		"INSERT INTO sessions (token_hash, account_id, csrf_token, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+		`INSERT INTO sessions (token_hash, account_id, csrf_token, created_at, last_seen_at)
+		SELECT ?, ?, ?, ?, ? WHERE ? = '' OR EXISTS (SELECT 1 FROM accounts WHERE id = ? AND password_hash = ?)`,
 		hashToken(id),
 		accountID,
 		csrf,
 		now,
 		now,
+		onlyIfHash,
+		accountID,
+		onlyIfHash,
 	)
 	if err != nil {
 		return "", fmt.Errorf("store a session: %w", err)
+	}
+
+	if n, rowsErr := result.RowsAffected(); rowsErr != nil || n == 0 {
+		return "", errors.Join(errPasswordChanged, rowsErr)
 	}
 
 	return id, nil
@@ -95,15 +108,6 @@ func (s *Service) deleteSession(ctx context.Context, sessionID string) error {
 	_, err := s.db.DB().ExecContext(ctx, "DELETE FROM sessions WHERE token_hash = ?", hashToken(sessionID))
 
 	return err
-}
-
-// DeleteSessions ends every session of an account, for example after its password changed or it was blocked.
-func (s *Service) DeleteSessions(ctx context.Context, accountID int64) error {
-	if _, err := s.db.DB().ExecContext(ctx, "DELETE FROM sessions WHERE account_id = ?", accountID); err != nil {
-		return fmt.Errorf("delete the sessions of an account: %w", err)
-	}
-
-	return nil
 }
 
 // ResolveAccount is the web server's lookup. A cookie that holds no live session is cleared. The row is written
@@ -195,10 +199,6 @@ func clearSessionCookie(w http.ResponseWriter) {
 	cookie.MaxAge = -1
 
 	http.SetCookie(w, cookie)
-}
-
-func (s *Service) getAccount(w http.ResponseWriter, r *http.Request) {
-	s.render(w, r, http.StatusOK, "account", "account.title", nil)
 }
 
 // postLogout deletes the session row on the server, so a copied cookie stops working too.

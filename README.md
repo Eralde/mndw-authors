@@ -32,18 +32,32 @@ are limited. Each limit counts in a fixed window that starts with the first requ
 | a sign-up letter | e-mail address | 3 per hour, 6 per 24 hours |
 | a sign-up letter | client address | 10 per hour, 30 per 24 hours |
 | a sign-up letter | the whole service | 200 per 24 hours |
+| a reset request | e-mail address | 3 per hour |
+| a reset request | client address | 10 per hour, 30 per 24 hours |
+| a reset letter that is really sent | the whole service | 100 per 24 hours |
 | a sign-in attempt | e-mail address and client address | 10 per 15 minutes |
 | a sign-in attempt | client address | 50 per 15 minutes |
 | a sign-in attempt | e-mail address | 100 per 24 hours |
 | creating an account behind a link | client address | 30 per hour |
+| setting a password behind a reset link | client address | 30 per hour |
+| a wrong current password when changing the password | the account's address | 10 per 15 minutes |
+| changing the password | client address | 50 per 15 minutes |
 
 A refused request gets a 429 page that says when to try again, sends no letter and costs no password hash. Only wrong
-passwords are counted: a sign-in with the right password gives its own count back. A limit that is full still refuses
-the right password, so a stranger who guesses wrongly at an address can keep its owner from signing in until the
-window ends. The counters are kept in the database, so a restart does not clear them.
+passwords are counted: a sign-in or a password change with the right password gives its own count back. A limit that is
+full still refuses the right password, so a stranger who guesses wrongly at an address can keep its owner from signing
+in until the window ends; a password reset clears the sign-in counters of the address and is the way in.
 
-**What is not limited:** right passwords. A client that holds an account can sign in as often as the password hash
-slots allow, and while it does, other people may get the "busy" page.
+**What is not limited:** right passwords. A client that holds an account can sign in or change its password as often as
+the password hash slots allow, and while it does, other people may get the "busy" page. The "password changed" notice
+letter is in no limit either, so changing the password again and again sends a notice each time.
+
+A reset request is counted when it is made, whether or not an account uses the address, so the answer tells nothing
+about accounts. The reset letter itself is counted after the answer, when it is really sent, and only for an address
+with an account: requests for made-up addresses use none of the 100 a day. When that budget is full the letter is not
+sent, the person sees the usual page, and the log names the rule. The reset limit by address has no daily part: a
+window must not be longer than the hour the link in a letter works, so that a person who is refused always has a live
+link in the mailbox. The counters are kept in the database, so a restart does not clear them.
 
 **Behind a reverse proxy** the service sees every visitor as the proxy's loopback address, so it takes the client
 address from the last entry of `X-Forwarded-For`, and only from a loopback peer. The proxy must set that header
@@ -54,10 +68,26 @@ the service logs one warning. IPv6 clients count by their /64.
 For the two sign-up rules by address, `name+tag@example.org` counts as `name@example.org`, so tagged variants of one
 mailbox share its limit; the letter still goes to the address as typed. Sign-in rules count the address as it is.
 
-What is stored for the limits: the e-mail address as typed at sign-up or at login (in lower case; at sign-up without a
-`+tag` part) and the client address, in the database, until the window ends (at most 24 hours); an expired row is
-deleted at the next counted request or at the next start, so it can stay a little longer. An address that is not valid
-is not stored.
+What is stored for the limits: the e-mail address as typed at sign-up, reset or login (in lower case; at sign-up
+without a `+tag` part) and the client address, in the database, until the window ends (at most 24 hours); an expired
+row is deleted at the next counted request or at the next start, so it can stay a little longer. An address that is not
+valid is not stored.
+
+## Forgotten and changed passwords
+
+The sign-in page links to a form with one field, the address. The answer is the same page for an address that an
+account uses and for one that none uses: the same status, the same headers and the same database write. Only a known
+address gets a letter, and it goes out after the answer, so the time of the answer tells nothing; a letter that cannot
+be sent shows only in the log. The link in the letter works once and for one hour (earlier links stay valid until one
+is used, then all end), and the page behind it sets the new password. A reset ends every session of the account and
+does not sign anyone in: a sign-in needs the password, and later the second proof that administrators will have. A
+signed-in author changes the password on the account page with the current one; the other sessions end and the
+reset links end. Both ways send a letter to the address that says the password was changed. It holds no link that
+acts. A reset needs a mail sender, which the service has only in development mode for now: without one the page says
+that reset is not available.
+
+What is stored for it: a reset link is a SHA-256 of a random token, the account's number and the end of its hour. A
+request for an address that no account uses stores the same row with no account and nothing about the address.
 
 ## What it is not
 

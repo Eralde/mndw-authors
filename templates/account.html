@@ -3,6 +3,15 @@
 <p>{{.T "account.display_name"}}: {{.Account.DisplayName}}</p>
 <p>{{.T "account.author_id"}}: <code>{{.Account.AuthorID}}</code></p>
 <p>{{.T "account.public_notice"}}</p>
+{{if .Data.Changed}}<p class="notice">{{.T "account.password_changed"}}</p>{{end}}
+{{if .Data.MessageKey}}<p class="notice">{{.Notice .Data.MessageKey .Data.WaitKey}}</p>{{end}}
+<h2>{{.T "account.change_password"}}</h2>
+<form method="post" action="/account/password">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<label>{{.T "account.current_password"}} <input type="password" name="current_password" maxlength="200" required autocomplete="current-password"></label>
+<label>{{.T "account.new_password"}} <input type="password" name="new_password" minlength="10" maxlength="200" required autocomplete="new-password"></label>
+<button type="submit">{{.T "account.change_submit"}}</button>
+</form>
 <form method="post" action="/logout">
 <input type="hidden" name="csrf_token" value="{{.CSRF}}">
 <button type="submit">{{.T "account.logout"}}</button>

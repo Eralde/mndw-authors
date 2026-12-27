@@ -19,7 +19,8 @@ type Message struct {
 }
 
 // Sender delivers a letter. The error of Send is logged, so it must never contain the recipient's address (providers
-// often repeat it in their answers: a client wraps or replaces such text).
+// often repeat it in their answers: a client wraps or replaces such text). Send must return when ctx ends: the service
+// waits for the letters that go out after an answer, and a sender that ignores its context holds up the shutdown.
 type Sender interface {
 	Send(ctx context.Context, m Message) error
 }

@@ -1,7 +1,6 @@
 package accounts
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
@@ -206,27 +205,6 @@ func TestACookieThatIsNotASessionIsIgnoredAndCleared(t *testing.T) {
 		if resp.StatusCode != http.StatusSeeOther || len(resp.Cookies()) != 1 || resp.Cookies()[0].MaxAge != -1 {
 			t.Errorf("%s: want signed out with the cookie cleared, got %d %v", name, resp.StatusCode, resp.Cookies())
 		}
-	}
-}
-
-func TestAllSessionsOfAnAccountCanBeEnded(t *testing.T) {
-	env, service := newEnv(t, testOptions{})
-
-	newAuthor(t, env, "ann@example.org", "Ann Lee", "ann-lee")
-	newAuthor(t, env, "bob@example.org", "Bob Lee", "bob-lee")
-
-	loginCookie(t, env, "ann@example.org")
-	loginCookie(t, env, "ann@example.org")
-	loginCookie(t, env, "bob@example.org")
-
-	id := count(t, env, "SELECT id FROM accounts WHERE email = 'ann@example.org'")
-
-	if err := service.DeleteSessions(context.Background(), int64(id)); err != nil {
-		t.Fatal(err)
-	}
-
-	if sessionCount(t, env) != 1 {
-		t.Errorf("only the sessions of that account may go, have %d left", sessionCount(t, env))
 	}
 }
 

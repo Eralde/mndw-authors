@@ -20,6 +20,9 @@ type testOptions struct {
 	signupClosed bool
 	sender       func(real mail.Sender) mail.Sender
 	password     PasswordConfig
+	// noSender builds the service as production does while sign-up is closed and no mail provider is set up.
+	noSender      bool
+	letterTimeout time.Duration
 }
 
 // cheapPasswords keeps the hash tests fast; the production cost is checked on the defaults, not by running it.
@@ -49,6 +52,10 @@ func newEnv(t *testing.T, opts testOptions) (*webtest.Env, *Service) {
 			sender = opts.sender(env.Outbox)
 		}
 
+		if opts.noSender {
+			sender = nil
+		}
+
 		var err error
 
 		service, err = New(Options{
@@ -60,6 +67,8 @@ func newEnv(t *testing.T, opts testOptions) (*webtest.Env, *Service) {
 			BaseURL:    "https://authors.example.org",
 			SignupOpen: !opts.signupClosed,
 			Password:   opts.password,
+
+			LetterTimeout: opts.letterTimeout,
 		})
 		if err != nil {
 			t.Fatal(err)

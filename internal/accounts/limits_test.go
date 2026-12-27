@@ -58,7 +58,8 @@ func fill(t *testing.T, env *webtest.Env, name, key string) {
 	}
 
 	_, err := env.Store.DB().Exec(
-		"INSERT INTO request_limits (rule, key, count, window_ends_at) VALUES (?, ?, ?, ?)",
+		`INSERT INTO request_limits (rule, key, count, window_ends_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT (rule, key) DO UPDATE SET count = excluded.count, window_ends_at = excluded.window_ends_at`,
 		name,
 		key,
 		r.limit,
@@ -86,14 +87,6 @@ func counter(t *testing.T, env *webtest.Env, name, key string) (int, int64) {
 	return n, end
 }
 
-func mustExec(t *testing.T, env *webtest.Env, query string, args ...any) {
-	t.Helper()
-
-	if _, err := env.Store.DB().Exec(query, args...); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func fillSlots(service *Service) {
 	for range cap(service.passwords.slots) {
 		service.passwords.slots <- struct{}{}
@@ -108,21 +101,29 @@ func freeSlots(service *Service) {
 
 func TestTheRulesAreTheAgreedOnes(t *testing.T) {
 	type agreed struct {
-		by     keyKind
-		limit  int
-		window time.Duration
+		actions action
+		by      keyKind
+		limit   int
+		window  time.Duration
 	}
 
 	want := map[string]agreed{
-		"signup-address-hour": {byAddress, 3, time.Hour},
-		"signup-address-day":  {byAddress, 6, 24 * time.Hour},
-		"signup-client-hour":  {byClient, 10, time.Hour},
-		"signup-client-day":   {byClient, 30, 24 * time.Hour},
-		"signup-service-day":  {byService, 200, 24 * time.Hour},
-		"login-pair":          {byPair, 10, 15 * time.Minute},
-		"login-client":        {byClient, 50, 15 * time.Minute},
-		"login-address":       {byAddress, 100, 24 * time.Hour},
-		"create-client":       {byClient, 30, time.Hour},
+		"signup-address-hour":       {actionSignup, byAddress, 3, time.Hour},
+		"signup-address-day":        {actionSignup, byAddress, 6, 24 * time.Hour},
+		"signup-client-hour":        {actionSignup, byClient, 10, time.Hour},
+		"signup-client-day":         {actionSignup, byClient, 30, 24 * time.Hour},
+		"signup-service-day":        {actionSignup, byService, 200, 24 * time.Hour},
+		"reset-letters-service-day": {actionResetLetter, byService, 100, 24 * time.Hour},
+		"login-pair":                {actionLogin, byPair, 10, 15 * time.Minute},
+		"login-client":              {actionLogin, byClient, 50, 15 * time.Minute},
+		"login-address":             {actionLogin, byAddress, 100, 24 * time.Hour},
+		"create-client":             {actionCreate, byClient, 30, time.Hour},
+		"reset-address-hour":        {actionReset, byAddress, 3, time.Hour},
+		"reset-client-hour":         {actionReset, byClient, 10, time.Hour},
+		"reset-client-day":          {actionReset, byClient, 30, 24 * time.Hour},
+		"set-password-client":       {actionSetPassword, byClient, 30, time.Hour},
+		"change-account":            {actionChange, byAddress, 10, 15 * time.Minute},
+		"change-client":             {actionChange, byClient, 50, 15 * time.Minute},
 	}
 
 	if len(rules) != len(want) {
@@ -130,8 +131,8 @@ func TestTheRulesAreTheAgreedOnes(t *testing.T) {
 	}
 
 	for _, r := range rules {
-		if got, ok := want[r.name]; !ok || got != (agreed{r.by, r.limit, r.window}) {
-			t.Errorf("rule %s: have %+v, agreed %+v", r.name, agreed{r.by, r.limit, r.window}, got)
+		if got, ok := want[r.name]; !ok || got != (agreed{r.actions, r.by, r.limit, r.window}) {
+			t.Errorf("rule %s: have %+v, agreed %+v", r.name, agreed{r.actions, r.by, r.limit, r.window}, got)
 		}
 	}
 }
@@ -140,8 +141,13 @@ func TestTheRulesAreTheAgreedOnes(t *testing.T) {
 // the rule counts by, and are spread over the window so that no shorter rule on the same key fills first.
 func TestEveryRuleStopsItsActionAtItsLimit(t *testing.T) {
 	for _, r := range rules {
+		if r.actions == actionResetLetter {
+			// Counted by the letter after the answer, not by a request: TestTheResetLetterBudget... below.
+			continue
+		}
+
 		t.Run(r.name, func(t *testing.T) {
-			env, _ := newEnv(t, testOptions{})
+			env, service := newEnv(t, testOptions{})
 
 			email := func(i int) string {
 				switch r.by {
@@ -165,7 +171,13 @@ func TestEveryRuleStopsItsActionAtItsLimit(t *testing.T) {
 				allowed int
 			)
 
-			switch r.action {
+			act := r.actions
+
+			if act&actionSignup != 0 {
+				act = actionSignup
+			}
+
+			switch act {
 			case actionSignup:
 				allowed = http.StatusAccepted
 				do = func(i int) (*http.Response, string) { return signUpFrom(t, env, email(i), ip(i)) }
@@ -184,6 +196,29 @@ func TestEveryRuleStopsItsActionAtItsLimit(t *testing.T) {
 
 				allowed = http.StatusConflict
 				do = func(i int) (*http.Response, string) { return createFrom(t, env, token, "Owner", "joiner", ip(i)) }
+			case actionReset:
+				allowed = http.StatusAccepted
+				do = func(i int) (*http.Response, string) { return resetFrom(t, env, email(i), ip(i)) }
+			case actionSetPassword:
+				// Each request needs a link of its own: the first success ends every link of its account.
+				seeded := seedAccounts(t, env, service, r.limit+2)
+				allowed = http.StatusSeeOther
+				do = func(i int) (*http.Response, string) {
+					return env.PostForm(t, "/reset/"+seeded[i].token, url.Values{"password": {"a new long passphrase"}}, "X-Forwarded-For", ip(i))
+				}
+			case actionChange:
+				// The address rule needs one account, the client rule needs one account for each request.
+				seeded := seedAccounts(t, env, service, r.limit+2)
+				allowed = http.StatusForbidden
+				do = func(i int) (*http.Response, string) {
+					who := seeded[i]
+
+					if r.by == byAddress {
+						who = seeded[0]
+					}
+
+					return changeFrom(t, env, who, "not the password", "a new long passphrase", ip(i))
+				}
 			}
 
 			spacing := r.window / time.Duration(r.limit)
@@ -212,7 +247,7 @@ func TestEveryRuleStopsItsActionAtItsLimit(t *testing.T) {
 				t.Errorf("the log must name the rule %s:\n%s", r.name, env.Logs.String())
 			}
 
-			if r.action == actionSignup && len(env.Letters(t)) != r.limit {
+			if act == actionSignup && len(env.Letters(t)) != r.limit {
 				t.Errorf("a refused sign-up must send no letter: %d letters, want %d", len(env.Letters(t)), r.limit)
 			}
 
@@ -223,6 +258,95 @@ func TestEveryRuleStopsItsActionAtItsLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// seeded is an account written straight into the database, with a session and a reset link that outlives the tests'
+// clock, so that a test can have many of them without the cost of creating them one by one.
+type seeded struct {
+	id     int64
+	email  string
+	cookie string
+	csrf   string
+	token  string
+}
+
+func seedAccounts(t *testing.T, env *webtest.Env, service *Service, n int) []seeded {
+	t.Helper()
+
+	hash, err := service.passwords.hash(context.Background(), goodPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := toStored(env.Clock.Now())
+	accounts := make([]seeded, n)
+
+	for i := range n {
+		who := seeded{email: emailN(i)}
+
+		session, tokenErr := randomToken()
+
+		if tokenErr != nil {
+			t.Fatal(tokenErr)
+		}
+
+		who.cookie, who.csrf = sessionCookieName+"="+session, "csrf-"+strconv.Itoa(i)
+
+		if who.token, tokenErr = randomToken(); tokenErr != nil {
+			t.Fatal(tokenErr)
+		}
+
+		result, err := env.Store.DB().Exec(
+			`INSERT INTO accounts (email, email_key, display_name, display_name_key, author_id, password_hash, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			who.email, who.email, "Person "+strconv.Itoa(i), "person "+strconv.Itoa(i), "person-"+strconv.Itoa(i), hash, now,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if who.id, err = result.LastInsertId(); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = env.Store.DB().Exec(
+			"INSERT INTO sessions (token_hash, account_id, csrf_token, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
+			hashToken(session), who.id, who.csrf, now, now,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = env.Store.DB().Exec(
+			"INSERT INTO reset_links (token_hash, account_id, expires_at) VALUES (?, ?, ?)",
+			hashToken(who.token), who.id, now+int64(48*time.Hour/time.Microsecond),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		accounts[i] = who
+	}
+
+	return accounts
+}
+
+func resetFrom(t *testing.T, env *webtest.Env, email, ip string) (*http.Response, string) {
+	t.Helper()
+
+	return env.PostForm(t, "/reset", url.Values{"email": {email}}, "X-Forwarded-For", ip)
+}
+
+func changeFrom(t *testing.T, env *webtest.Env, who seeded, current, next, ip string) (*http.Response, string) {
+	t.Helper()
+
+	return env.PostForm(
+		t,
+		"/account/password",
+		url.Values{"current_password": {current}, "new_password": {next}, "csrf_token": {who.csrf}},
+		"X-Forwarded-For", ip,
+		"Cookie", who.cookie,
+	)
 }
 
 func TestARefusedRequestCostsNothing(t *testing.T) {
@@ -770,13 +894,23 @@ func TestTheLogNamesARuleOncePerWindowAndKeyAndNothingPrivate(t *testing.T) {
 }
 
 func TestWhenTheCountersCannotBeUsedNothingIsSentAndNobodyIsLetIn(t *testing.T) {
-	env, _ := newEnv(t, testOptions{})
+	env, service := newEnv(t, testOptions{})
 
 	newAuthor(t, env, "ann@example.org", "Ann Lee", "ann-lee")
 	signUp(t, env, "joiner@example.org")
 
 	token := linkToken(t, env, 1)
+	cookie := loginCookie(t, env, "ann@example.org")
+	csrf := pageToken(t, env, cookie)
+
+	requestReset(t, env, "ann@example.org")
+	waitLetters(t, service)
+
+	resetLink := resetToken(t, env, 2)
 	letters := len(env.Letters(t))
+	sessions := sessionCount(t, env)
+	hash := queryString(t, env, "SELECT password_hash FROM accounts WHERE id = 1")
+	links := count(t, env, "SELECT COUNT(*) FROM reset_links")
 
 	if _, err := env.Store.DB().Exec("DROP TABLE request_limits"); err != nil {
 		t.Fatal(err)
@@ -786,12 +920,52 @@ func TestWhenTheCountersCannotBeUsedNothingIsSentAndNobodyIsLetIn(t *testing.T) 
 		t.Errorf("a sign-up must answer 503 and send nothing: %d, %d letters", resp.StatusCode, len(env.Letters(t)))
 	}
 
-	if resp, _ := loginFrom(t, env, "ann@example.org", goodPassword, ipN(1)); resp.StatusCode != http.StatusInternalServerError || sessionCount(t, env) != 0 {
+	if resp, _ := loginFrom(t, env, "ann@example.org", goodPassword, ipN(1)); resp.StatusCode != http.StatusInternalServerError || sessionCount(t, env) != sessions {
 		t.Errorf("a login must answer 500 and open no session: %d", resp.StatusCode)
 	}
 
 	if resp, _ := createFrom(t, env, token, "Joiner", "joiner", ipN(1)); resp.StatusCode != http.StatusInternalServerError || accountCount(t, env) != 1 {
 		t.Errorf("a creation must answer 500 and create nothing: %d", resp.StatusCode)
+	}
+
+	if resp, _ := requestReset(t, env, "ann@example.org"); resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("a reset request must answer 503: %d", resp.StatusCode)
+	}
+
+	waitLetters(t, service)
+
+	if len(env.Letters(t)) != letters || count(t, env, "SELECT COUNT(*) FROM reset_links") != links {
+		t.Error("a reset request that could not be counted sends no letter and stores no link")
+	}
+
+	if resp, _ := setPassword(t, env, resetLink, newPassword); resp.StatusCode != http.StatusInternalServerError || queryString(t, env, "SELECT password_hash FROM accounts WHERE id = 1") != hash {
+		t.Errorf("a new password behind a link must answer 500 and change nothing: %d", resp.StatusCode)
+	}
+
+	if resp, _ := changePassword(t, env, cookie, csrf, goodPassword, newPassword); resp.StatusCode != http.StatusInternalServerError || queryString(t, env, "SELECT password_hash FROM accounts WHERE id = 1") != hash {
+		t.Errorf("a password change must answer 500 and change nothing: %d", resp.StatusCode)
+	}
+}
+
+func TestANewPasswordBehindALinkIsNotSetWhenItsCounterCannotBeWritten(t *testing.T) {
+	env, service := newEnv(t, testOptions{})
+
+	newAuthor(t, env, "ann@example.org", "Ann Lee", "ann-lee")
+	requestReset(t, env, "ann@example.org")
+	waitLetters(t, service)
+
+	token := resetToken(t, env, 1)
+	hash := queryString(t, env, "SELECT password_hash FROM accounts")
+
+	// Reading and deleting counters still work (the write of the new password clears some): only counting fails.
+	mustExec(t, env, "CREATE TRIGGER no_counting BEFORE INSERT ON request_limits BEGIN SELECT RAISE(ABORT, 'locked'); END")
+
+	if resp, _ := setPassword(t, env, token, newPassword); resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("want the error page, got %d", resp.StatusCode)
+	}
+
+	if queryString(t, env, "SELECT password_hash FROM accounts") != hash {
+		t.Error("a request that could not be counted must not set the password")
 	}
 }
 

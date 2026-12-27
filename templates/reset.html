@@ -1,0 +1,16 @@
+{{define "content"}}<h1>{{.Title}}</h1>
+{{if .Data.Unavailable}}
+<p>{{.T "reset.not_available"}}</p>
+{{else if .Data.Done}}
+<p>{{.T "reset.sent"}}</p>
+{{else}}
+<p>{{.T "reset.lead"}}</p>
+{{if .Data.MessageKey}}<p class="notice">{{.Notice .Data.MessageKey .Data.WaitKey}}</p>{{end}}
+<form method="post" action="/reset">
+{{if .CSRF}}<input type="hidden" name="csrf_token" value="{{.CSRF}}">{{end}}
+<label>{{.T "reset.email"}} <input type="email" name="email" value="{{.Data.Email}}" required autocomplete="email"></label>
+<button type="submit">{{.T "reset.submit"}}</button>
+</form>
+<p><a href="/login">{{.T "login.title"}}</a></p>
+{{end}}
+{{end}}

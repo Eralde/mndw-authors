@@ -154,6 +154,17 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 		Logger:          logger,
 		ShutdownTimeout: shutdownTimeout,
 	})
+
+	// Letters that go out after an answer (password resets, notices) finish before the database closes; ctx has ended
+	// by now, so they get a time of their own.
+	lettersCtx, cancelLetters := context.WithTimeout(context.Background(), shutdownTimeout)
+
+	defer cancelLetters()
+
+	if waitErr := accountService.Wait(lettersCtx); waitErr != nil {
+		logger.Warn("stopping: some letters were cut", "err", waitErr)
+	}
+
 	if errors.Is(err, web.ErrShutdownTimeout) {
 		logger.Warn("stopping: some requests were cut", "err", err)
 

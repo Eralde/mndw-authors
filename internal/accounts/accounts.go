@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/eralde/mndw-authors/internal/clock"
@@ -30,6 +31,8 @@ import (
 const (
 	// linkLifetime is how long the link in a sign-up letter can be used.
 	linkLifetime = 24 * time.Hour
+	// resetLifetime is how long the link in a password-reset letter can be used.
+	resetLifetime = time.Hour
 	// defaultLetterTimeout is how long one letter may take to send.
 	defaultLetterTimeout = 30 * time.Second
 )
@@ -64,8 +67,12 @@ type Service struct {
 	// dummyHash is checked when a login names no usable account, so that an unknown address costs the same hash.
 	dummyHash string
 	site      *web.Server
-	// letterTimeout bounds the sending of one letter.
+	// Letters that must not delay the answer run in goroutines of this service: letterTimeout bounds each one,
+	// pending counts them and Wait finishes them at shutdown; background is what Wait cancels when it gives up.
 	letterTimeout time.Duration
+	background    context.Context
+	stopLetters   context.CancelFunc
+	pending       sync.WaitGroup
 }
 
 // New builds the service.
@@ -94,6 +101,8 @@ func New(opts Options) (*Service, error) {
 		letterTimeout = defaultLetterTimeout
 	}
 
+	background, stopLetters := context.WithCancel(context.Background())
+
 	svc := &Service{
 		db:         opts.Store,
 		clock:      opts.Clock,
@@ -106,6 +115,8 @@ func New(opts Options) (*Service, error) {
 		dummyHash:  dummyHash,
 
 		letterTimeout: letterTimeout,
+		background:    background,
+		stopLetters:   stopLetters,
 	}
 
 	if err = svc.deleteExpiredLinks(context.Background()); err != nil {
@@ -129,8 +140,70 @@ func (s *Service) Register(site *web.Server) {
 	site.HandleFunc("POST /login", s.postLogin)
 	site.HandleFunc("GET /create/{token}", s.getCreate)
 	site.HandleFunc("POST /create/{token}", s.postCreate)
+	site.HandleFunc("GET /reset", s.getReset)
+	site.HandleFunc("POST /reset", s.postReset)
+	site.HandleFunc("GET /reset/{token}", s.getResetLink)
+	site.HandleFunc("POST /reset/{token}", s.postResetLink)
 	site.Handle("GET /account", web.RequireAccount(http.HandlerFunc(s.getAccount)))
+	site.Handle("POST /account/password", web.RequireAccount(http.HandlerFunc(s.postChangePassword)))
 	site.Handle("POST /logout", web.RequireAccount(http.HandlerFunc(s.postLogout)))
+}
+
+// sendLater sends a letter after the answer went out, so that the time of the answer does not depend on whether a
+// letter is sent at all. The send has its own time limit. A failure is logged with the account id and never with the
+// address (a sender's error holds none). A letter with a daily budget (limited, not 0) is counted just before it is
+// sent and is not sent when the budget is used up.
+func (s *Service) sendLater(kind string, limited action, accountID int64, msg mail.Message) {
+	s.pending.Go(func() {
+		ctx, cancel := context.WithTimeout(s.background, s.letterTimeout)
+
+		defer cancel()
+
+		if limited != 0 && !s.mayStartLetter(ctx, kind, limited) {
+			return
+		}
+
+		if err := s.sender.Send(ctx, msg); err != nil {
+			s.log.Error("send a letter", "kind", kind, "account", accountID, "err", err)
+		}
+	})
+}
+
+// mayStartLetter counts a letter that the service really sends against the rules of limited (the whole service's
+// daily budget). A full counter or a counter that cannot be used means no letter; the log names the rule (the first
+// time in a window) and nothing is shown to the person. The count stays when the send then fails: the provider may
+// have taken the letter.
+func (s *Service) mayStartLetter(ctx context.Context, kind string, limited action) bool {
+	_, stopped, err := s.count(ctx, limited, "", "")
+	if err != nil {
+		s.log.Error("count a letter", "kind", kind, "err", err)
+
+		return false
+	}
+
+	return stopped == nil
+}
+
+// Wait returns when every letter sent after an answer is finished, or when ctx ends: then the letters still running
+// are canceled. Call it once the server has stopped taking requests.
+func (s *Service) Wait(ctx context.Context) error {
+	done := make(chan struct{})
+
+	go func() {
+		s.pending.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		s.stopLetters()
+
+		<-done
+
+		return ctx.Err()
+	}
 }
 
 func (s *Service) render(w http.ResponseWriter, r *http.Request, status int, page, titleKey string, data any) {

@@ -244,11 +244,15 @@ func (s *Service) deleteLink(ctx context.Context, tokenHash []byte) error {
 	return err
 }
 
-// deleteExpiredLinks removes links that can no longer be used. It runs at start, at every sign-up and at every login.
+// deleteExpiredLinks removes sign-up and reset links that can no longer be used. It runs at start, at every sign-up
+// and at every login (a reset request deletes the expired reset links in its own transaction).
 func (s *Service) deleteExpiredLinks(ctx context.Context) error {
-	_, err := s.db.DB().ExecContext(ctx, "DELETE FROM signup_links WHERE expires_at <= ?", toStored(s.clock.Now()))
-	if err != nil {
-		return fmt.Errorf("remove expired links: %w", err)
+	now := toStored(s.clock.Now())
+
+	for _, query := range []string{"DELETE FROM signup_links WHERE expires_at <= ?", "DELETE FROM reset_links WHERE expires_at <= ?"} {
+		if _, err := s.db.DB().ExecContext(ctx, query, now); err != nil {
+			return fmt.Errorf("remove expired links: %w", err)
+		}
 	}
 
 	return nil

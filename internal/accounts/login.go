@@ -17,8 +17,10 @@ type loginData struct {
 	Next        string
 	Failed      bool
 	Unavailable bool
-	MessageKey  string
-	WaitKey     string
+	// PasswordChanged says that the person comes from a password reset.
+	PasswordChanged bool
+	MessageKey      string
+	WaitKey         string
 }
 
 type loginRecord struct {
@@ -27,7 +29,10 @@ type loginRecord struct {
 }
 
 func (s *Service) getLogin(w http.ResponseWriter, r *http.Request) {
-	s.render(w, r, http.StatusOK, "login", "login.title", loginData{Next: localPath(r.URL.Query().Get("next"))})
+	s.render(w, r, http.StatusOK, "login", "login.title", loginData{
+		Next:            localPath(r.URL.Query().Get("next")),
+		PasswordChanged: r.URL.Query().Get("reset") == "1",
+	})
 }
 
 // postLogin gives one answer for an unknown address and a wrong password, and spends one password hash in each case,
@@ -106,27 +111,44 @@ func (s *Service) postLogin(w http.ResponseWriter, r *http.Request) {
 
 	s.giveBack(r.Context(), counted, true)
 
+	// The session is made only while the account still holds the hash that was checked (or its renewal), so a
+	// password that a reset or a change replaced while this request ran cannot open a session.
+	current := record.hash
+
 	if outdated {
 		// The password was right, so the person is let in even when the renewal found no free slot or failed: the old
 		// hash stays and the next login tries again.
-		if err = s.renewHash(r.Context(), record, password); err != nil {
-			s.log.Error("renew a password hash", "account", record.id, "err", err)
+		renewed, renewErr := s.renewHash(r.Context(), record, password)
+
+		if renewErr != nil {
+			s.log.Error("renew a password hash", "account", record.id, "err", renewErr)
+		} else if renewed != "" {
+			current = renewed
+		} else {
+			current = s.heldHash(r.Context(), record, password)
 		}
 	}
 
-	s.signIn(w, r, record.id, data.Next)
+	s.signIn(w, r, record.id, data.Next, current)
 }
 
 // signIn gives the person a new session and sends them to next. A session id is never reused: the one the browser
-// already held, if any, ends here.
-func (s *Service) signIn(w http.ResponseWriter, r *http.Request, accountID int64, next string) {
+// already held, if any, ends here. A login passes the hash it checked as onlyIfHash; an empty value makes the session
+// unconditionally (the account was just created).
+func (s *Service) signIn(w http.ResponseWriter, r *http.Request, accountID int64, next, onlyIfHash string) {
 	if old, cookieErr := r.Cookie(sessionCookieName); cookieErr == nil {
 		if err := s.deleteSession(r.Context(), old.Value); err != nil {
 			s.log.Error("end the session replaced by a sign-in", "err", err)
 		}
 	}
 
-	id, err := s.createSession(r.Context(), accountID)
+	id, err := s.createSession(r.Context(), accountID, onlyIfHash)
+	if errors.Is(err, errPasswordChanged) {
+		s.render(w, r, http.StatusOK, "login", "login.title", loginData{Next: next, Failed: true})
+
+		return
+	}
+
 	if err != nil {
 		s.log.Error("create a session", "account", accountID, "err", err)
 		web.Error(w, r, http.StatusInternalServerError)
@@ -176,23 +198,69 @@ func (s *Service) findLogin(ctx context.Context, key string) (loginRecord, bool,
 	return record, true, nil
 }
 
-// renewHash stores the password again under the current parameters. It changes the row only while the old hash is
-// still there, so it never undoes a password change that happened in between.
-func (s *Service) renewHash(ctx context.Context, record loginRecord, password string) error {
-	hash, err := s.passwords.hash(ctx, password)
-	if err != nil {
-		return err
+// heldHash is the hash a login can tie its session to after its own renewal changed no row. Another login of the same
+// person may have renewed the hash first: when the password still matches the hash that is stored now, that hash is
+// the one to use, so a right password is not refused. When the password was replaced meanwhile, the old hash is kept
+// and the session is refused.
+func (s *Service) heldHash(ctx context.Context, record loginRecord, password string) string {
+	stored, found, err := s.findLoginByID(ctx, record.id)
+	if err != nil || !found || stored == record.hash {
+		if err != nil {
+			s.log.Error("read a password hash again", "account", record.id, "err", err)
+		}
+
+		return record.hash
 	}
 
-	_, err = s.db.DB().ExecContext(
+	matches, _, err := s.passwords.verify(ctx, stored, password)
+	if err != nil || !matches {
+		return record.hash
+	}
+
+	return stored
+}
+
+// findLoginByID reads the stored hash of an account.
+func (s *Service) findLoginByID(ctx context.Context, id int64) (string, bool, error) {
+	var hash string
+
+	err := s.db.DB().QueryRowContext(ctx, "SELECT password_hash FROM accounts WHERE id = ?", id).Scan(&hash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+
+	if err != nil {
+		return "", false, err
+	}
+
+	return hash, true, nil
+}
+
+// renewHash stores the password again under the current parameters and returns the new hash, or "" when the row was
+// not changed. It changes the row only while the old hash is still there, so it never brings back a password that a
+// reset or a change replaced in between.
+func (s *Service) renewHash(ctx context.Context, record loginRecord, password string) (string, error) {
+	hash, err := s.passwords.hash(ctx, password)
+	if err != nil {
+		return "", err
+	}
+
+	result, err := s.db.DB().ExecContext(
 		ctx,
 		"UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ?",
 		hash,
 		record.id,
 		record.hash,
 	)
+	if err != nil {
+		return "", err
+	}
 
-	return err
+	if n, rowsErr := result.RowsAffected(); rowsErr != nil || n == 0 {
+		return "", rowsErr
+	}
+
+	return hash, nil
 }
 
 // localPath returns value when it is a path of this site and the default page otherwise. It refuses everything a

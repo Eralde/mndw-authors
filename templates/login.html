@@ -1,4 +1,5 @@
 {{define "content"}}<h1>{{.Title}}</h1>
+{{if .Data.PasswordChanged}}<p class="notice">{{.T "login.password_changed"}}</p>{{end}}
 {{if .Data.Failed}}<p class="notice">{{.T "login.failed"}}</p>{{end}}
 {{if .Data.MessageKey}}<p class="notice">{{.Notice .Data.MessageKey .Data.WaitKey}}</p>{{end}}
 {{if .Data.Unavailable}}<p class="notice">{{.T "login.unavailable"}}</p>{{end}}
@@ -9,5 +10,6 @@
 <label>{{.T "login.password"}} <input type="password" name="password" required autocomplete="current-password"></label>
 <button type="submit">{{.T "login.submit"}}</button>
 </form>
+<p><a href="/reset">{{.T "login.forgot"}}</a></p>
 <p><a href="/signup">{{.T "signup.title"}}</a></p>
 {{end}}

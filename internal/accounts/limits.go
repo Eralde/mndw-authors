@@ -11,13 +11,19 @@ import (
 	"time"
 )
 
-// action is what a request asks for; the rules of an action are counted together.
+// action is what a request asks for; the rules of an action are counted together. The values are bits, so that one
+// rule can count several actions (the letters of the whole service).
 type action int
 
 const (
-	actionSignup action = iota + 1
+	actionSignup action = 1 << iota
 	actionLogin
 	actionCreate
+	actionReset
+	actionSetPassword
+	actionChange
+	// actionResetLetter is counted when a reset letter is really sent, after the answer.
+	actionResetLetter
 )
 
 // keyKind says what a rule counts by.
@@ -37,18 +43,19 @@ const (
 // rule limits one action by one key in a fixed window. The window starts with the first counted attempt.
 type rule struct {
 	// name is what the log shows, and the first half of the key of the row.
-	name   string
-	action action
-	by     keyKind
-	limit  int
-	window time.Duration
-	// message is the text key of the refusal page.
+	name string
+	// actions are the requests that count against the rule.
+	actions action
+	by      keyKind
+	limit   int
+	window  time.Duration
+	// message is the text key of the refusal page; a rule that is counted after the answer has none.
 	message string
 	// ignoreTag cuts "+tag" from the local part of the address in the key, so that "a+1@" and "a+2@" count as one
 	// mailbox. Only the sign-up rules do it: at login it would let one person lock another out.
 	ignoreTag bool
-	// clearedByLogin means that a right password deletes the counter instead of taking back one attempt.
-	clearedByLogin bool
+	// clearedByRightPassword means that a right password deletes the counter instead of taking back one attempt.
+	clearedByRightPassword bool
 }
 
 const (
@@ -60,31 +67,53 @@ const (
 // them is full; nothing is counted then. Two windows on one key (an hour and a day) are two rules: the short one
 // stops a burst, the long one a slow stream.
 //
-// What the rules do not limit: right passwords. A right password takes its own count back, so a client that holds an
-// account can sign in as often as the hash slots allow, and while it does so other people may get the "busy" page.
-// The rules bound guesses, not the work of a person who knows the password.
+// What the rules do not limit: right passwords. A right password takes its own count back (a sign-in, and the current
+// password of a password change), so a client that holds an account can sign in or change its password as often as the
+// hash slots allow, and while it does so other people may get the "busy" page. The rules bound guesses, not the work of
+// a person who knows the password. Notice letters ("password changed") are in no rule either.
 //
 //   - signup by address: a stranger cannot fill somebody's mailbox with letters. The "+tag" of the local part is cut
 //     ("a+1@" and "a+2@" are one mailbox, only here); dots and other spellings are not folded, the client and service
 //     rules bound those.
 //   - signup by client: one machine or network cannot flood many mailboxes.
-//   - signup by service: a botnet cannot make the service the source of a flood; it also bounds the mail bill.
+//   - sign-up letters of the whole service: a botnet cannot make the service the source of a flood. It counts
+//     requests, so made-up addresses use it up too; the reset letters have a counter of their own and are not
+//     reached by it.
+//   - reset letters of the whole service: counts the letters that are really handed to the sender, after the answer
+//     and only for addresses that have an account, so made-up addresses cost nothing here. When it is full the
+//     letter is not sent and the log names the rule; the person sees the same page as always. Together with the
+//     sign-up letters this bounds the mail bill (200 and 100 a day).
 //   - login by pair: one client guesses at most 10 passwords for one address per 15 minutes. A right password
 //     deletes the counter.
 //   - login by client: one client cannot try many addresses with wrong passwords.
 //   - login by address: guesses from many clients at one address stay under 100 a day. The same limit locks the
-//     owner out for as long, also with the right password.
+//     owner out for as long, also with the right password; a reset clears these counters.
 //   - create by client: one client cannot make many accounts through links it holds (every creation costs a hash).
+//   - reset by address and by client: the same as sign-up, for the letters that a reset sends. A reset for an
+//     address that no account uses sends nothing but counts the same, so the limit tells nothing about accounts.
+//     The address is counted by its spelling, with no hour-to-day stream: the window must not be longer than the
+//     life of the link (one hour), so that a person who is refused always has a live link from an earlier request
+//     in the mailbox; a longer window would let a stranger lock the owner out of the reset for a day.
+//   - set a password behind a reset link, by client: one client cannot keep the hash slots busy through a link.
+//   - change by address (the account's own) and by client: someone who holds a stolen session cannot guess the
+//     current password.
 var rules = []rule{
-	{name: "signup-address-hour", action: actionSignup, by: byAddress, limit: 3, window: hour, message: "limit.signup_address", ignoreTag: true},
-	{name: "signup-address-day", action: actionSignup, by: byAddress, limit: 6, window: day, message: "limit.signup_address", ignoreTag: true},
-	{name: "signup-client-hour", action: actionSignup, by: byClient, limit: 10, window: hour, message: "limit.signup_busy"},
-	{name: "signup-client-day", action: actionSignup, by: byClient, limit: 30, window: day, message: "limit.signup_busy"},
-	{name: "signup-service-day", action: actionSignup, by: byService, limit: 200, window: day, message: "limit.signup_busy"},
-	{name: "login-pair", action: actionLogin, by: byPair, limit: 10, window: 15 * time.Minute, message: "limit.login", clearedByLogin: true},
-	{name: "login-client", action: actionLogin, by: byClient, limit: 50, window: 15 * time.Minute, message: "limit.login"},
-	{name: "login-address", action: actionLogin, by: byAddress, limit: 100, window: day, message: "limit.login"},
-	{name: "create-client", action: actionCreate, by: byClient, limit: 30, window: hour, message: "limit.create"},
+	{name: "signup-address-hour", actions: actionSignup, by: byAddress, limit: 3, window: hour, message: "limit.signup_address", ignoreTag: true},
+	{name: "signup-address-day", actions: actionSignup, by: byAddress, limit: 6, window: day, message: "limit.signup_address", ignoreTag: true},
+	{name: "signup-client-hour", actions: actionSignup, by: byClient, limit: 10, window: hour, message: "limit.signup_busy"},
+	{name: "signup-client-day", actions: actionSignup, by: byClient, limit: 30, window: day, message: "limit.signup_busy"},
+	{name: "signup-service-day", actions: actionSignup, by: byService, limit: 200, window: day, message: "limit.letters_busy"},
+	{name: "reset-letters-service-day", actions: actionResetLetter, by: byService, limit: 100, window: day},
+	{name: "login-pair", actions: actionLogin, by: byPair, limit: 10, window: 15 * time.Minute, message: "limit.login", clearedByRightPassword: true},
+	{name: "login-client", actions: actionLogin, by: byClient, limit: 50, window: 15 * time.Minute, message: "limit.login"},
+	{name: "login-address", actions: actionLogin, by: byAddress, limit: 100, window: day, message: "limit.login"},
+	{name: "create-client", actions: actionCreate, by: byClient, limit: 30, window: hour, message: "limit.create"},
+	{name: "reset-address-hour", actions: actionReset, by: byAddress, limit: 3, window: hour, message: "limit.reset_address"},
+	{name: "reset-client-hour", actions: actionReset, by: byClient, limit: 10, window: hour, message: "limit.reset_busy"},
+	{name: "reset-client-day", actions: actionReset, by: byClient, limit: 30, window: day, message: "limit.reset_busy"},
+	{name: "set-password-client", actions: actionSetPassword, by: byClient, limit: 30, window: hour, message: "limit.set_password"},
+	{name: "change-account", actions: actionChange, by: byAddress, limit: 10, window: 15 * time.Minute, message: "limit.change", clearedByRightPassword: true},
+	{name: "change-client", actions: actionChange, by: byClient, limit: 50, window: 15 * time.Minute, message: "limit.change"},
 }
 
 // held is a counted attempt, so that it can be taken back.
@@ -148,7 +177,7 @@ func (s *Service) count(ctx context.Context, a action, emailKey, client string) 
 	var rows []row
 
 	for _, r := range rules {
-		if r.action != a {
+		if r.actions&a == 0 {
 			continue
 		}
 
@@ -265,7 +294,7 @@ func (s *Service) giveBack(ctx context.Context, counted []held, rightPassword bo
 	for _, h := range counted {
 		var err error
 
-		if rightPassword && h.rule.clearedByLogin {
+		if rightPassword && h.rule.clearedByRightPassword {
 			_, err = s.db.DB().ExecContext(ctx, "DELETE FROM request_limits WHERE rule = ? AND key = ?", h.rule.name, h.key)
 		} else {
 			_, err = s.db.DB().ExecContext(

@@ -220,7 +220,7 @@ func TestRenewingAHashNeverOverwritesANewerPassword(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err = service.renewHash(context.Background(), stale, goodPassword); err != nil {
+	if _, err = service.renewHash(context.Background(), stale, goodPassword); err != nil {
 		t.Fatal(err)
 	}
 
