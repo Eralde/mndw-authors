@@ -1,0 +1,12 @@
+{{define "content"}}<h1>{{.Title}}</h1>
+{{if .Data.Failed}}<p class="notice">{{.T "login.failed"}}</p>{{end}}
+{{if .Data.Unavailable}}<p class="notice">{{.T "login.unavailable"}}</p>{{end}}
+<form method="post" action="/login">
+{{if .CSRF}}<input type="hidden" name="csrf_token" value="{{.CSRF}}">{{end}}
+<input type="hidden" name="next" value="{{.Data.Next}}">
+<label>{{.T "login.email"}} <input type="email" name="email" required autocomplete="username"></label>
+<label>{{.T "login.password"}} <input type="password" name="password" required autocomplete="current-password"></label>
+<button type="submit">{{.T "login.submit"}}</button>
+</form>
+<p><a href="/signup">{{.T "signup.title"}}</a></p>
+{{end}}

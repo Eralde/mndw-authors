@@ -17,6 +17,7 @@ package web
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"html/template"
@@ -39,6 +40,16 @@ type Pinger interface {
 	Ping(ctx context.Context) error
 }
 
+// AccountResolver loads a signed-in account and may refresh or clear its cookie.
+type AccountResolver func(w http.ResponseWriter, r *http.Request) (Account, bool, error)
+
+const (
+	// CSRFField is the name of the form field that carries a signed-in session's CSRF token.
+	CSRFField = "csrf_token"
+	// CSRFHeader carries the same token for a request without a form body (a DELETE, or a script's fetch).
+	CSRFHeader = "X-CSRF-Token"
+)
+
 // Config is what the server needs from outside.
 type Config struct {
 	Logger  *slog.Logger
@@ -56,14 +67,15 @@ type Config struct {
 	// nobody is ever signed in. It may write to the response (a refreshed or cleared cookie). An error is a
 	// failure of the lookup, answered with 500: it never means "signed out". The session code provides the lookup
 	// and the admin flag.
-	ResolveAccount func(w http.ResponseWriter, r *http.Request) (Account, bool, error)
+	ResolveAccount AccountResolver
 }
 
 // Server is the router with its middleware. Code that adds pages registers routes with Handle.
 type Server struct {
-	cfg   Config
-	mux   *http.ServeMux
-	pages map[string]*template.Template
+	cfg         Config
+	mux         *http.ServeMux
+	pages       map[string]*template.Template
+	crossOrigin *http.CrossOriginProtection
 }
 
 // New builds the server with the routes of the skeleton: the start page, /healthz and /static/.
@@ -73,7 +85,12 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
-	s := &Server{cfg: cfg, mux: http.NewServeMux(), pages: pages}
+	s := &Server{
+		cfg:         cfg,
+		mux:         http.NewServeMux(),
+		pages:       pages,
+		crossOrigin: http.NewCrossOriginProtection(),
+	}
 
 	s.Handle("GET /{$}", http.HandlerFunc(s.home))
 	s.Handle("GET /healthz", http.HandlerFunc(s.healthz))
@@ -86,7 +103,7 @@ func New(cfg Config) (*Server, error) {
 }
 
 // Handle registers a route. The request log names the route by its pattern, so a token in a path (a pattern such
-// as "GET /confirm/{token}") never reaches the log.
+// as "GET /create/{token}") never reaches the log.
 func (s *Server) Handle(pattern string, h http.Handler) {
 	s.mux.Handle(pattern, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if st := stateOf(r.Context()); st != nil {
@@ -106,6 +123,7 @@ func (s *Server) HandleFunc(pattern string, h http.HandlerFunc) {
 func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
 
+	h = s.csrf(h)
 	h = s.authenticate(h)
 	h = s.bodyLimit(h)
 	h = s.recoverer(h)
@@ -141,6 +159,65 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(status)
 
 	_ = json.NewEncoder(w).Encode(body)
+}
+
+// csrf is the one place that guards every request that changes state, whatever route it reaches. A route cannot
+// opt out by being new: the check runs before the router.
+//
+//   - Every request that is not GET, HEAD or OPTIONS must pass http.CrossOriginProtection: a browser that sends
+//     Sec-Fetch-Site or Origin must say "same origin" (or "none"). That is all that protects /login and /signup,
+//     which have no session yet, from a form on another site. Requests without either header (curl, tests) pass.
+//   - Behind a reverse proxy the proxy must pass the Host header on, or Origin can never match it.
+//   - A signed-in request also needs the session's own token, in the "csrf_token" form field or the X-CSRF-Token
+//     header. Go reads a form body only for POST, PUT and PATCH, so a DELETE needs the header.
+//
+// The one exception is the publish API under /api/publish/: it is used with a bearer token and never with a cookie,
+// so a request that carries "Authorization: Bearer" there skips both checks. Without the header it is checked like
+// any other. A handler under that path must use the token alone: the session cookie is still read there, so it
+// must not call CurrentAccount.
+func (s *Server) csrf(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isSafeMethod(r.Method) || isBearerPublish(r) {
+			next.ServeHTTP(w, r)
+
+			return
+		}
+
+		if err := s.crossOrigin.Check(r); err != nil {
+			Error(w, r, http.StatusForbidden)
+
+			return
+		}
+
+		if account, ok := CurrentAccount(r.Context()); ok {
+			token := r.Header.Get(CSRFHeader)
+
+			if token == "" {
+				if !ParseForm(w, r) {
+					return
+				}
+
+				token = r.PostForm.Get(CSRFField)
+			}
+
+			// An account without a token (a bug elsewhere) must never match an empty form field.
+			if account.CSRFToken == "" || subtle.ConstantTimeCompare([]byte(token), []byte(account.CSRFToken)) != 1 {
+				errorWithKey(w, r, http.StatusForbidden, "error.403.stale")
+
+				return
+			}
+		}
+
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isSafeMethod(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
+}
+
+func isBearerPublish(r *http.Request) bool {
+	return strings.HasPrefix(r.URL.Path, "/api/publish/") && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ")
 }
 
 // ParseForm reads the request's form. When it cannot, it writes the error page (413 for a body over the cap,

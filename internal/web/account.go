@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"net/http"
+	"strings"
 )
 
 type ctxKey int
@@ -14,8 +15,12 @@ const (
 
 // Account is the signed-in account of a request.
 type Account struct {
-	ID    int64
-	Admin bool
+	ID          int64
+	Admin       bool
+	Email       string
+	DisplayName string
+	AuthorID    string
+	CSRFToken   string
 }
 
 // reqState is shared between the request log (outermost) and the layers inside it, so the log can name the route
@@ -48,8 +53,7 @@ func ContextWithAccount(ctx context.Context, a Account) context.Context {
 	return context.WithValue(ctx, accountKey, a)
 }
 
-// RequireAccount lets a request through only when an account is signed in; otherwise it redirects to the login
-// page (served once sign-in exists).
+// RequireAccount lets a request through only when an account is signed in; otherwise it redirects to /login.
 func RequireAccount(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if _, ok := CurrentAccount(r.Context()); !ok {
@@ -77,7 +81,9 @@ func RequireAdmin(next http.Handler) http.Handler {
 
 func (s *Server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.cfg.ResolveAccount != nil {
+		// Static files never depend on who is signed in: no lookup, and a dead cookie is not answered with Set-Cookie
+		// next to a public Cache-Control.
+		if s.cfg.ResolveAccount != nil && !strings.HasPrefix(r.URL.Path, "/static/") {
 			a, ok, err := s.cfg.ResolveAccount(w, r)
 			if err != nil {
 				s.cfg.Logger.Error("look up the account", "err", err)

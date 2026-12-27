@@ -8,8 +8,8 @@
 //     the process list, and the config file may be copied around or shown in a bug report;
 //  4. flags, which override the config file for the settings that have one.
 //
-// Config file keys: listen, base_url, data_dir, outbox_dir, mail_from. Secrets file keys: MAIL_API_KEY. Flags: see
-// Usage. The shutdown time and the request body cap are constants of the program, not settings.
+// Config file keys: listen, base_url, data_dir, outbox_dir, mail_from, signup_open. Secrets file keys: MAIL_API_KEY.
+// Flags: see Usage. The shutdown time and the request body cap are constants of the program, not settings.
 //
 // Development settings (a temporary database, letters written to a folder, plain http) need --dev, and --dev
 // is a flag only: a config file that carried it could be copied to the server by mistake. Without --dev these
@@ -60,15 +60,18 @@ type Settings struct {
 	MailFrom string
 	// MailAPIKey is the mail provider's key.
 	MailAPIKey Secret
+	// SignupOpen allows new account requests. Development mode turns it on by default.
+	SignupOpen bool
 }
 
 // fileSettings is the config file. A pointer tells "not in the file" from a zero value.
 type fileSettings struct {
-	Listen    *string `json:"listen"`
-	BaseURL   *string `json:"base_url"`
-	DataDir   *string `json:"data_dir"`
-	OutboxDir *string `json:"outbox_dir"`
-	MailFrom  *string `json:"mail_from"`
+	Listen     *string `json:"listen"`
+	BaseURL    *string `json:"base_url"`
+	DataDir    *string `json:"data_dir"`
+	OutboxDir  *string `json:"outbox_dir"`
+	MailFrom   *string `json:"mail_from"`
+	SignupOpen *bool   `json:"signup_open"`
 }
 
 // newFlagSet builds the flag set for both Load and Usage.
@@ -124,9 +127,13 @@ func Load(args []string) (Settings, error) {
 	s := Settings{
 		Listen: DefaultListen,
 	}
+	signupInFile := false
 
 	if path := flags["config"]; path != "" {
-		if err := applyConfigFile(&s, path); err != nil {
+		var err error
+
+		signupInFile, err = applyConfigFile(&s, path)
+		if err != nil {
 			return Settings{}, err
 		}
 	}
@@ -138,6 +145,12 @@ func Load(args []string) (Settings, error) {
 	}
 
 	s.Dev = flags["dev"] == "true"
+
+	// Development opens sign-up unless the config file says otherwise; production keeps it closed until the file
+	// opens it.
+	if s.Dev && !signupInFile {
+		s.SignupOpen = true
+	}
 
 	if v, ok := flags["listen"]; ok {
 		s.Listen = v
@@ -162,16 +175,17 @@ func Load(args []string) (Settings, error) {
 	return s, nil
 }
 
-func applyConfigFile(s *Settings, path string) error {
+// applyConfigFile reads the config file into s and says whether the file set signup_open.
+func applyConfigFile(s *Settings, path string) (bool, error) {
 	data, _, err := readFile(path)
 	if err != nil {
-		return fmt.Errorf("config file: %w", err)
+		return false, fmt.Errorf("config file: %w", err)
 	}
 
 	var f fileSettings
 
 	if err := decodeStrict(data, &f); err != nil {
-		return fmt.Errorf("config file %s: %w", path, err)
+		return false, fmt.Errorf("config file %s: %w", path, err)
 	}
 
 	setString(&s.Listen, f.Listen)
@@ -180,7 +194,13 @@ func applyConfigFile(s *Settings, path string) error {
 	setString(&s.OutboxDir, f.OutboxDir)
 	setString(&s.MailFrom, f.MailFrom)
 
-	return nil
+	if f.SignupOpen == nil {
+		return false, nil
+	}
+
+	s.SignupOpen = *f.SignupOpen
+
+	return true, nil
 }
 
 func setString(dst *string, src *string) {
@@ -256,6 +276,10 @@ func (s *Settings) finish() error {
 
 		if s.OutboxDir != "" {
 			add("outbox_dir: letters as files are a development setting and need --dev")
+		}
+
+		if s.SignupOpen {
+			add("signup_open: needs --dev: no mail provider is configured, so a letter could not leave the service")
 		}
 	}
 

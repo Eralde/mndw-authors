@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/eralde/mndw-authors/internal/accounts"
 	"github.com/eralde/mndw-authors/internal/clock"
 	"github.com/eralde/mndw-authors/internal/config"
 	"github.com/eralde/mndw-authors/internal/i18n"
@@ -89,7 +90,8 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 		logger.Warn("development mode: plain http, letters are written to files, the database is not kept unless --data-dir is set")
 	}
 
-	if err := prepareOutbox(settings, dataDir, logger); err != nil {
+	sender, err := prepareOutbox(settings, dataDir, logger)
+	if err != nil {
 		return err
 	}
 
@@ -110,16 +112,32 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 		}
 	}()
 
-	site, err := web.New(web.Config{
-		Logger:       logger,
-		Catalog:      catalog,
-		Database:     db,
-		MaxBodyBytes: maxBodyBytes,
-		LocalOnly:    settings.Dev,
+	accountService, err := accounts.New(accounts.Options{
+		Store:      db,
+		Clock:      clock.System{},
+		Logger:     logger,
+		Sender:     sender,
+		Catalog:    catalog,
+		BaseURL:    settings.BaseURL,
+		SignupOpen: settings.SignupOpen,
 	})
 	if err != nil {
 		return err
 	}
+
+	site, err := web.New(web.Config{
+		Logger:         logger,
+		Catalog:        catalog,
+		Database:       db,
+		MaxBodyBytes:   maxBodyBytes,
+		LocalOnly:      settings.Dev,
+		ResolveAccount: accountService.ResolveAccount,
+	})
+	if err != nil {
+		return err
+	}
+
+	accountService.Register(site)
 
 	ln, err := net.Listen("tcp", settings.Listen)
 	if err != nil {
@@ -145,11 +163,10 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 	return err
 }
 
-// prepareOutbox creates the folder of the development outbox and says where it is. Nothing sends letters yet; the
-// pages that do will build their sender from this folder.
-func prepareOutbox(settings config.Settings, dataDir string, logger *slog.Logger) error {
+// prepareOutbox returns the development sender; production mail is added when a provider is chosen.
+func prepareOutbox(settings config.Settings, dataDir string, logger *slog.Logger) (mail.Sender, error) {
 	if !settings.Dev {
-		return nil
+		return nil, nil
 	}
 
 	dir := settings.OutboxDir
@@ -160,10 +177,10 @@ func prepareOutbox(settings config.Settings, dataDir string, logger *slog.Logger
 
 	outbox, err := mail.NewOutbox(dir, settings.MailFrom, clock.System{})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	logger.Info("letters are written to files", "dir", outbox.Dir())
 
-	return nil
+	return outbox, nil
 }

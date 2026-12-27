@@ -1,0 +1,10 @@
+{{define "content"}}<h1>{{.Title}}</h1>
+<p>{{.T "account.email"}}: {{.Account.Email}}</p>
+<p>{{.T "account.display_name"}}: {{.Account.DisplayName}}</p>
+<p>{{.T "account.author_id"}}: <code>{{.Account.AuthorID}}</code></p>
+<p>{{.T "account.public_notice"}}</p>
+<form method="post" action="/logout">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<button type="submit">{{.T "account.logout"}}</button>
+</form>
+{{end}}

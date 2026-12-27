@@ -1,0 +1,19 @@
+{{define "content"}}<h1>{{.Title}}</h1>
+{{if .Data.Closed}}
+<p>{{.T "signup.closed"}}</p>
+{{else if .Data.Valid}}
+<p>{{.T "create.address" .Data.Email}}</p>
+<p>{{.T "create.public_notice"}}</p>
+{{if .Data.MessageKey}}<p class="notice">{{.T .Data.MessageKey}}</p>{{end}}
+<form method="post" action="/create/{{.Data.Token}}">
+{{if .CSRF}}<input type="hidden" name="csrf_token" value="{{.CSRF}}">{{end}}
+<label>{{.T "create.display_name"}} <input name="display_name" value="{{.Data.DisplayName}}" maxlength="100" required autocomplete="name"></label>
+<label>{{.T "create.author_id"}} <input name="author_id" value="{{.Data.AuthorID}}" maxlength="64" pattern="[a-z0-9][a-z0-9\-]*" required autocapitalize="none" spellcheck="false"></label>
+<label>{{.T "create.password"}} <input type="password" name="password" minlength="10" maxlength="200" required autocomplete="new-password"></label>
+<button type="submit">{{.T "create.submit"}}</button>
+</form>
+{{else}}
+<p>{{.T "create.invalid"}}</p>
+<p><a href="/signup">{{.T "signup.title"}}</a></p>
+{{end}}
+{{end}}

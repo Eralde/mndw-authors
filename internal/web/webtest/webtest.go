@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,11 +28,14 @@ var Start = time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
 
 // Env is a running test server and what a test needs to look at.
 type Env struct {
-	Web    *web.Server
-	Store  *store.Store
-	Clock  *clock.Fake
-	Outbox *mail.Outbox
-	Logs   *Logs
+	Web     *web.Server
+	Store   *store.Store
+	Clock   *clock.Fake
+	Outbox  *mail.Outbox
+	Catalog *i18n.Catalog
+	Logs    *Logs
+	// Logger writes to Logs.
+	Logger *slog.Logger
 	// Client does not follow redirects, so a test sees them.
 	Client *http.Client
 	URL    string
@@ -38,6 +43,7 @@ type Env struct {
 
 type options struct {
 	account   *web.Account
+	resolver  func(*Env) web.AccountResolver
 	maxBytes  int64
 	localOnly bool
 }
@@ -45,9 +51,22 @@ type options struct {
 // Option changes how the test server is built.
 type Option func(*options)
 
+// CSRFToken is the session token of an account made by WithAccount that names none; send it in the "csrf_token"
+// field of a POST.
+const CSRFToken = "test-session-token"
+
 // WithAccount makes every request arrive from this signed-in account, as if the session code had found it.
 func WithAccount(a web.Account) Option {
+	if a.CSRFToken == "" {
+		a.CSRFToken = CSRFToken
+	}
+
 	return func(o *options) { o.account = &a }
+}
+
+// WithResolver builds a real account resolver and may register its routes on the test server.
+func WithResolver(build func(*Env) web.AccountResolver) Option {
+	return func(o *options) { o.resolver = build }
 }
 
 // WithMaxBody sets the request body cap.
@@ -115,20 +134,22 @@ func New(t testing.TB, opts ...Option) *Env {
 	}
 
 	logs := &Logs{}
+	logger := slog.New(slog.NewTextHandler(logs, nil))
 
 	cfg := web.Config{
-		Logger:       slog.New(slog.NewTextHandler(logs, nil)),
+		Logger:       logger,
 		Catalog:      catalog,
 		Database:     db,
 		MaxBodyBytes: o.maxBytes,
 		LocalOnly:    o.localOnly,
 	}
-
-	if o.account != nil {
-		account := *o.account
-		cfg.ResolveAccount = func(http.ResponseWriter, *http.Request) (web.Account, bool, error) {
-			return account, true, nil
+	var resolver web.AccountResolver
+	cfg.ResolveAccount = func(w http.ResponseWriter, r *http.Request) (web.Account, bool, error) {
+		if resolver == nil {
+			return web.Account{}, false, nil
 		}
+
+		return resolver(w, r)
 	}
 
 	site, err := web.New(cfg)
@@ -136,22 +157,28 @@ func New(t testing.TB, opts ...Option) *Env {
 		t.Fatal(err)
 	}
 
+	env := &Env{Web: site, Store: db, Clock: clk, Outbox: outbox, Catalog: catalog, Logs: logs, Logger: logger}
+
+	if o.resolver != nil {
+		resolver = o.resolver(env)
+	} else if o.account != nil {
+		account := *o.account
+		resolver = func(http.ResponseWriter, *http.Request) (web.Account, bool, error) {
+			return account, true, nil
+		}
+	}
+
 	srv := httptest.NewServer(site.Handler())
 
 	t.Cleanup(srv.Close)
 
-	return &Env{
-		Web:    site,
-		Store:  db,
-		Clock:  clk,
-		Outbox: outbox,
-		Logs:   logs,
-		URL:    srv.URL,
-		Client: &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-			Timeout:       5 * time.Second,
-		},
+	env.URL = srv.URL
+	env.Client = &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Timeout:       5 * time.Second,
 	}
+
+	return env
 }
 
 // Do sends a request to the server and returns the response with its body read. A "Host" pair among the headers
@@ -187,6 +214,15 @@ func (e *Env) Do(t testing.TB, method, path string, body io.Reader, header ...st
 	}
 
 	return resp, string(text)
+}
+
+// PostForm sends a form with Do. Extra header pairs work as in Do.
+func (e *Env) PostForm(t testing.TB, path string, values url.Values, header ...string) (*http.Response, string) {
+	t.Helper()
+
+	header = append([]string{"Content-Type", "application/x-www-form-urlencoded"}, header...)
+
+	return e.Do(t, http.MethodPost, path, strings.NewReader(values.Encode()), header...)
 }
 
 // Letters reads the letters the server has sent to the outbox, oldest first.

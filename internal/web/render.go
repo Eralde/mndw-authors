@@ -20,6 +20,7 @@ type Page struct {
 	Lang    string
 	Title   string
 	Account *Account
+	CSRF    string
 	Data    any
 	tr      *i18n.Translator
 }
@@ -50,6 +51,7 @@ func (s *Server) Render(w http.ResponseWriter, r *http.Request, status int, v Vi
 
 	if a, ok := CurrentAccount(r.Context()); ok {
 		page.Account = &a
+		page.CSRF = a.CSRFToken
 	}
 
 	var buf bytes.Buffer
@@ -71,6 +73,10 @@ func (s *Server) Render(w http.ResponseWriter, r *http.Request, status int, v Vi
 // Error writes the error page for a status. The text is fixed per status: it never repeats anything from the
 // request or from the error that caused it.
 func Error(w http.ResponseWriter, r *http.Request, status int) {
+	errorWithKey(w, r, status, "error."+strconv.Itoa(status))
+}
+
+func errorWithKey(w http.ResponseWriter, r *http.Request, status int, key string) {
 	// The handler may have set headers for the response it meant to send (a download, a cache lifetime); none of
 	// them fits an error page.
 	h := w.Header()
@@ -92,7 +98,6 @@ func Error(w http.ResponseWriter, r *http.Request, status int) {
 	s := st.server
 	tr := s.translator(r)
 
-	key := "error." + strconv.Itoa(status)
 	message := tr.T(key)
 
 	if message == key {

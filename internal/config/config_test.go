@@ -33,7 +33,7 @@ func TestLoadDevAloneNeedsNothingElse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if !s.Dev || s.DataDir != "" || s.OutboxDir != "" {
+	if !s.Dev || !s.SignupOpen || s.DataDir != "" || s.OutboxDir != "" {
 		t.Errorf("a temporary database and the default outbox are expected: %+v", s)
 	}
 
@@ -69,6 +69,32 @@ func TestLoadOrder(t *testing.T) {
 	}
 }
 
+func TestSignupOpenIsFalseByDefaultAndDevelopmentCanCloseIt(t *testing.T) {
+	prodArgs := []string{
+		"--config", writeFile(t, "default.json", `{"mail_from": "authors@example.org"}`, 0o644),
+		"--base-url", "https://authors.example.org",
+		"--data-dir", "/var/lib/mndw-authors",
+	}
+	prod, err := Load(prodArgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if prod.SignupOpen {
+		t.Error("sign-up must be closed by default")
+	}
+
+	closedConfig := writeFile(t, "closed.json", `{"signup_open": false}`, 0o644)
+	dev, err := Load([]string{"--dev", "--config", closedConfig})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if dev.SignupOpen {
+		t.Error("an explicit config value must override the --dev default")
+	}
+}
+
 func TestLoadRefuses(t *testing.T) {
 	prod := []string{"--base-url", "https://authors.example.org", "--data-dir", "/var/lib/mndw-authors"}
 	worldReadable := writeFile(t, "secrets.env", "MAIL_API_KEY="+secretValue+"\n", 0o644)
@@ -76,6 +102,7 @@ func TestLoadRefuses(t *testing.T) {
 	secretWithoutKey := writeFile(t, "secrets.env", secretValue+"\n", 0o600)
 	unknownKey := writeFile(t, "secrets.env", secretValue+"=x\n", 0o600)
 	devInFile := writeFile(t, "config.json", `{"dev": true}`, 0o644)
+	signupOpenInProduction := writeFile(t, "open.json", `{"signup_open": true}`, 0o644)
 	secretInFile := writeFile(t, "config.json", `{"mail_api_key": "`+secretValue+`"}`, 0o644)
 
 	cases := []struct {
@@ -91,6 +118,7 @@ func TestLoadRefuses(t *testing.T) {
 		{"development on a public address", []string{"--dev", "--listen", "0.0.0.0:8080"}, "loopback"},
 		{"development on all interfaces", []string{"--dev", "--listen", ":8080"}, "loopback"},
 		{"--dev in the config file", append([]string{"--config", devInFile}, prod...), `unknown field "dev"`},
+		{"open sign-up without a mail sender", append([]string{"--config", signupOpenInProduction}, prod...), "signup_open"},
 		{"a secret in the config file", append([]string{"--config", secretInFile}, prod...), "unknown field"},
 		{"a secrets file the world can read", append([]string{"--secrets", worldReadable}, prod...), "chmod 600"},
 		{"a secrets file the group can read", append([]string{"--secrets", groupReadable}, prod...), "chmod 600"},

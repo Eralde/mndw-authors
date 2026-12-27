@@ -6,14 +6,20 @@ service builds the plugin in an isolated container, checks the result, and puts 
 admin approves it, the version goes into an unsigned draft of the repository's index, which the publisher checks and
 signs with mndw's own command.
 
-**State: in development.** Only the skeleton of the service exists: settings, the SQLite store with its migrations,
-the web layer (security headers, request log, error pages, `/healthz`), the development mail outbox and the English and
-Russian text catalog. There are no accounts, plugins or builds yet, and nothing to install or deploy; the rest of this
-page describes what the service is meant to be.
+**State: in development.** The service has settings, the SQLite store with its migrations, the web layer (security
+headers, request log, error pages, CSRF checks, `/healthz`), the development mail outbox, the English and Russian text
+catalog, and accounts: sign-up, login and sessions. There are no plugins or builds yet, and
+nothing to install or deploy; the rest of this page describes what the service is meant to be.
 
-To look at the skeleton, run `go run ./cmd/mndw-authors --dev` and open <http://127.0.0.1:8080/>. Development mode uses a
-temporary database and writes letters to files; without `--dev` the service needs a data folder, an https address and a
-config file (see `AGENTS.md`).
+To try it, run `go run ./cmd/mndw-authors --dev` and open <http://127.0.0.1:8080/>. Development mode uses a temporary
+database, opens sign-up and writes letters to files (the link of the sign-up letter is in the `.eml` file; the log names the
+folder). Without `--dev` the service needs a data folder, an https address and a config file (see `AGENTS.md`), and
+sign-up stays closed: the service has no mail provider, so a letter could not leave it.
+
+The session cookie is `__Host-session` with `Secure`, also in development. By the browsers' documentation,
+Chromium and Firefox take a `Secure` cookie from a loopback address over plain http and Safari does not send it
+back; this has been checked with curl only and not yet in a browser, so sign-in over plain http in Safari is
+expected not to work and in Chromium and Firefox expected to work.
 
 ## What it is not
 

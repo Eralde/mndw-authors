@@ -1,0 +1,17 @@
+{{define "content"}}<h1>{{.Title}}</h1>
+{{if .Data.Closed}}
+<p>{{.T "signup.closed"}}</p>
+{{else if .Data.Done}}
+<p>{{.T "signup.sent"}}</p>
+{{else}}
+<p>{{.T "signup.lead"}}</p>
+<p>{{.T "signup.email_rule"}}</p>
+{{if .Data.MessageKey}}<p class="notice">{{.T .Data.MessageKey}}</p>{{end}}
+<form method="post" action="/signup">
+{{if .CSRF}}<input type="hidden" name="csrf_token" value="{{.CSRF}}">{{end}}
+<label>{{.T "signup.email"}} <input type="email" name="email" value="{{.Data.Email}}" required autocomplete="email"></label>
+<button type="submit">{{.T "signup.submit"}}</button>
+</form>
+<p><a href="/login">{{.T "login.title"}}</a></p>
+{{end}}
+{{end}}

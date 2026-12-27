@@ -1,5 +1,5 @@
-// Package mail sends letters. A Sender is the seam: the provider's client (not written yet) and the development
-// outbox, which writes each letter as an .eml file, both implement it.
+// Package mail sends letters. A Sender is the seam: a mail provider's client and the development outbox, which
+// writes each letter as an .eml file, both implement it.
 package mail
 
 import (
@@ -18,7 +18,8 @@ type Message struct {
 	Text    string
 }
 
-// Sender delivers a letter.
+// Sender delivers a letter. The error of Send is logged, so it must never contain the recipient's address (providers
+// often repeat it in their answers: a client wraps or replaces such text).
 type Sender interface {
 	Send(ctx context.Context, m Message) error
 }
