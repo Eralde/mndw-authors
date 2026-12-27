@@ -58,5 +58,5 @@ fi
 
 echo "fmt.sh: go-blanklr is not available." >&2
 echo "  go.mod has no tool line for it yet, and there is no mndw checkout at $mndw_dir." >&2
-echo "  Set MNDW_DIR to a local mndw checkout, or add the tool line (see AGENTS.md)." >&2
+echo "  Set MNDW_DIR to a local mndw checkout, or add this line to go.mod: tool github.com/eralde/mndw/tooling/go-blanklr" >&2
 exit 3

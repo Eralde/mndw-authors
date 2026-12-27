@@ -13,8 +13,8 @@ nothing to install or deploy; the rest of this page describes what the service i
 
 To try it, run `go run ./cmd/mndw-authors --dev` and open <http://127.0.0.1:8080/>. Development mode uses a temporary
 database, opens sign-up and writes letters to files (the link of the sign-up letter is in the `.eml` file; the log names the
-folder). Without `--dev` the service needs a data folder, an https address and a config file (see `AGENTS.md`), and
-sign-up stays closed: the service has no mail provider, so a letter could not leave it.
+folder). Without `--dev` the service needs a data folder, an https address and a config file (`internal/config` lists
+the settings), and sign-up stays closed: the service has no mail provider, so a letter could not leave it.
 
 The session cookie is `__Host-session` with `Secure`, also in development. By the browsers' documentation,
 Chromium and Firefox take a `Secure` cookie from a loopback address over plain http and Safari does not send it
@@ -114,8 +114,8 @@ sh scripts/check.sh          # everything CI runs; names each step that failed
 sh scripts/fmt.sh <files>    # format Go files (gofmt + go-blanklr)
 ```
 
-The checks work offline once the Go module cache holds the dependencies. `AGENTS.md` has the details for people and
-tools that work on the code.
+The checks work offline once the Go module cache holds the dependencies. A step whose tool is not installed is skipped,
+and the last line says how many were skipped.
 
 ## License
 
