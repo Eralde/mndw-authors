@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          # a module with no dependencies has no go.sum; the cache has nothing to key on, so it stays off until then
+          cache: ${{ hashFiles('go.sum') != '' }}
+
+      - name: Install golangci-lint
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
+          install-only: true
+
+      # One script, so CI and a local run cannot drift apart. It names the failed step in the log.
+      # The blank-line formatter (go-blanklr) comes from mndw's module through the `tool` line in go.mod;
+      # until that line exists the script skips that part and says so in its summary.
+      - name: Run checks
+        run: sh scripts/check.sh

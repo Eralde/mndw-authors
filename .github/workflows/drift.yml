@@ -1,0 +1,52 @@
+name: Contract drift
+
+# Weekly, and never a gate for a change. It takes the newest mndw master as the shared Go module
+# and runs the tests, to report a contract change that this repository has not taken yet.
+
+on:
+  schedule:
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # Before the first dependency on mndw's module there is nothing that can drift.
+      - name: Check for the mndw module
+        id: module
+        run: |
+          if grep -q 'github.com/eralde/mndw/daemon/contracts-go' go.mod; then
+            echo 'present=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::notice title=Contract drift::go.mod does not require the mndw module yet; nothing to compare.'
+            echo 'present=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      # The runner's checkout is a throwaway copy: go.mod and go.sum change here and are never pushed.
+      - name: Take mndw master
+        if: steps.module.outputs.present == 'true'
+        run: |
+          go get github.com/eralde/mndw/daemon/contracts-go@master
+          # a newer module can bring a dependency that go.sum lacks; without this the test would fail on that
+          go mod tidy
+
+      - name: Test against it
+        if: steps.module.outputs.present == 'true'
+        run: go test ./...

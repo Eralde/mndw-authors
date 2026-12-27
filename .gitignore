@@ -1,0 +1,20 @@
+# local workspace that points at an unpushed mndw checkout; never committed
+go.work
+go.work.sum
+
+# build output and caches
+/out/
+.cache/
+
+# local settings of coding agents; they can hold paths of a personal computer
+/.claude/
+/.codex/
+
+# local data and secrets of a development run
+.dev-data/
+.env
+.env.local
+secrets.env
+*.db
+*.db-shm
+*.db-wal
