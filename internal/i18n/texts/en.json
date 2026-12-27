@@ -1,0 +1,15 @@
+{
+  "site.name": "mndw plugin authors",
+  "site.footer": "A service for authors of mndw plugins.",
+  "home.title": "Plugin authors",
+  "home.lead": "Register a plugin name, submit a version and follow its review. Sign-up is not open yet.",
+  "error.title": "Error",
+  "error.home": "Back to the start page",
+  "error.400": "The request could not be understood.",
+  "error.403": "You may not open this page.",
+  "error.404": "This page does not exist.",
+  "error.413": "The request is too large.",
+  "error.421": "This address is not served here.",
+  "error.500": "Something went wrong on our side. Please try again later.",
+  "error.generic": "The request failed."
+}

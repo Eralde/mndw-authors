@@ -1,0 +1,278 @@
+package store
+
+import (
+	"context"
+	"path/filepath"
+	"sync"
+	"testing"
+	"testing/fstest"
+)
+
+func source(files map[string]string) migrationSource {
+	fsys := fstest.MapFS{}
+
+	for name, text := range files {
+		fsys["migrations/"+name] = &fstest.MapFile{Data: []byte(text)}
+	}
+
+	return migrationSource{fsys: fsys, dir: "migrations"}
+}
+
+var twoMigrations = map[string]string{
+	"0001_items.sql": "CREATE TABLE items (id INTEGER PRIMARY KEY) STRICT;",
+	"0002_seed.sql":  "INSERT INTO items (id) VALUES (1);",
+}
+
+func openTest(t *testing.T, path string, src migrationSource) *Store {
+	t.Helper()
+
+	s, err := open(context.Background(), path, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = s.Close() })
+
+	return s
+}
+
+func count(t *testing.T, s *Store, query string) int {
+	t.Helper()
+
+	var n int
+
+	if err := s.DB().QueryRow(query).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+
+	return n
+}
+
+func TestMigrationsApplyFromEmptyAndAreIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db", "authors.db")
+
+	first := openTest(t, path, source(twoMigrations))
+
+	if v, err := schemaVersion(context.Background(), first.DB()); err != nil || v != 2 {
+		t.Fatalf("want schema version 2, got %d (%v)", v, err)
+	}
+
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	again := openTest(t, path, source(twoMigrations))
+
+	if n := count(t, again, "SELECT COUNT(*) FROM items"); n != 1 {
+		t.Errorf("a second open must not run the seed again, got %d rows", n)
+	}
+
+	if n := count(t, again, "SELECT COUNT(*) FROM schema_migrations"); n != 2 {
+		t.Errorf("want 2 recorded migrations, got %d", n)
+	}
+}
+
+func TestFailedMigrationLeavesNothingBehind(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authors.db")
+
+	broken := map[string]string{
+		"0001_items.sql":  twoMigrations["0001_items.sql"],
+		"0002_broken.sql": "CREATE TABLE half (id INTEGER); THIS IS NOT SQL;",
+	}
+
+	if _, err := open(context.Background(), path, source(broken)); err == nil {
+		t.Fatal("a broken migration must fail the open")
+	}
+
+	s := openTest(t, path, source(map[string]string{"0001_items.sql": twoMigrations["0001_items.sql"]}))
+
+	if v, _ := schemaVersion(context.Background(), s.DB()); v != 1 {
+		t.Errorf("only the first migration may be recorded, got version %d", v)
+	}
+
+	if n := count(t, s, "SELECT COUNT(*) FROM sqlite_master WHERE name = 'half'"); n != 0 {
+		t.Error("the table of the failed migration must be rolled back")
+	}
+}
+
+func TestDatabaseNewerThanTheProgramIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authors.db")
+
+	_ = openTest(t, path, source(twoMigrations)).Close()
+
+	if _, err := open(context.Background(), path, source(map[string]string{"0001_items.sql": twoMigrations["0001_items.sql"]})); err == nil {
+		t.Fatal("an older program must not open a newer schema")
+	}
+}
+
+func TestMigrationNumbersMustNotSkip(t *testing.T) {
+	_, err := open(context.Background(), filepath.Join(t.TempDir(), "authors.db"), source(map[string]string{
+		"0001_a.sql": "SELECT 1;",
+		"0003_c.sql": "SELECT 1;",
+	}))
+	if err == nil {
+		t.Fatal("a gap in the numbers must fail")
+	}
+}
+
+func TestShippedMigrationsAreValid(t *testing.T) {
+	want, err := embeddedMigrations.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(context.Background(), filepath.Join(t.TempDir(), "authors.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = s.Close() }()
+
+	if v, err := schemaVersion(context.Background(), s.DB()); err != nil || v != len(want) {
+		t.Fatalf("want schema version %d, got %d (%v)", len(want), v, err)
+	}
+}
+
+func TestOpenSetsPragmas(t *testing.T) {
+	s := openTest(t, filepath.Join(t.TempDir(), "authors.db"), source(twoMigrations))
+
+	var mode string
+
+	if err := s.DB().QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil || mode != "wal" {
+		t.Errorf("want the wal journal, got %q (%v)", mode, err)
+	}
+
+	if n := count(t, s, "PRAGMA foreign_keys"); n != 1 {
+		t.Error("foreign keys must be on")
+	}
+
+	if n := count(t, s, "PRAGMA busy_timeout"); n != 5000 {
+		t.Errorf("want a 5000 ms busy timeout, got %d", n)
+	}
+}
+
+func TestSnapshotCopiesTheDatabase(t *testing.T) {
+	dir := t.TempDir()
+	s := openTest(t, filepath.Join(dir, "authors.db"), source(twoMigrations))
+	dest := filepath.Join(dir, "backup.db")
+
+	if err := s.SnapshotTo(context.Background(), dest); err != nil {
+		t.Fatal(err)
+	}
+
+	copied := openTest(t, dest, source(twoMigrations))
+
+	if n := count(t, copied, "SELECT COUNT(*) FROM items"); n != 1 {
+		t.Errorf("the snapshot must hold the data, got %d rows", n)
+	}
+
+	if err := s.SnapshotTo(context.Background(), dest); err == nil {
+		t.Error("a snapshot must not overwrite a file")
+	}
+}
+
+func TestConcurrentReadThenWriteTransactionsAllSucceed(t *testing.T) {
+	s := openTest(t, filepath.Join(t.TempDir(), "authors.db"), source(map[string]string{
+		"0001_counter.sql": "CREATE TABLE counter (n INTEGER NOT NULL) STRICT; INSERT INTO counter (n) VALUES (0);",
+	}))
+
+	const workers, rounds = 8, 25
+
+	var wg sync.WaitGroup
+
+	failures := make(chan error, workers*rounds)
+
+	for range workers {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for range rounds {
+				failures <- bump(s)
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(failures)
+
+	for err := range failures {
+		if err != nil {
+			t.Fatalf("a transaction that reads and then writes must wait for the lock, not fail: %v", err)
+		}
+	}
+
+	if n := count(t, s, "SELECT n FROM counter"); n != workers*rounds {
+		t.Errorf("want %d, got %d", workers*rounds, n)
+	}
+}
+
+func bump(s *Store) error {
+	tx, err := s.DB().BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+
+	var n int
+
+	if err := tx.QueryRow("SELECT n FROM counter").Scan(&n); err != nil {
+		_ = tx.Rollback()
+
+		return err
+	}
+
+	if _, err := tx.Exec("UPDATE counter SET n = ?", n+1); err != nil {
+		_ = tx.Rollback()
+
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func TestAMigrationAnotherOpenerAppliedFirstIsSkipped(t *testing.T) {
+	s := openTest(t, filepath.Join(t.TempDir(), "authors.db"), source(map[string]string{"README.md": ""}))
+
+	list, err := source(twoMigrations).load()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The second call is the opener that read the version before the first one finished.
+	for range 2 {
+		if err := apply(context.Background(), s.DB(), list[0]); err != nil {
+			t.Fatalf("an applied migration must be skipped, not run again: %v", err)
+		}
+	}
+
+	if n := count(t, s, "SELECT COUNT(*) FROM schema_migrations"); n != 1 {
+		t.Errorf("want one record, got %d", n)
+	}
+}
+
+func TestTwoOpenersOnOneNewFile(t *testing.T) {
+	src := source(map[string]string{"0001_two.sql": "CREATE TABLE a (x INTEGER); CREATE TABLE b (x INTEGER);"})
+
+	for range 10 {
+		path := filepath.Join(t.TempDir(), "authors.db")
+		results := make(chan error, 2)
+
+		for range 2 {
+			go func() {
+				s, err := open(context.Background(), path, src)
+				if err == nil {
+					err = s.Close()
+				}
+
+				results <- err
+			}()
+		}
+
+		for range 2 {
+			if err := <-results; err != nil {
+				t.Fatalf("two processes opening one new file must both succeed: %v", err)
+			}
+		}
+	}
+}

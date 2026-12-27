@@ -1,0 +1,85 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+)
+
+// decodeStrict reads one JSON object and refuses unknown keys, so a misspelled setting, a development switch
+// or a secret in the wrong file is an error and not silently ignored.
+func decodeStrict(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected data after the JSON object")
+	}
+
+	return nil
+}
+
+func applySecretsFile(s *Settings, path string) error {
+	data, mode, err := readFile(path)
+	if err != nil {
+		return fmt.Errorf("secrets file: %w", err)
+	}
+
+	if mode.Perm()&0o077 != 0 {
+		return fmt.Errorf("secrets file %s: mode %04o lets other users read it; run chmod 600", path, mode.Perm())
+	}
+
+	values, err := parseSecrets(data)
+	if err != nil {
+		return fmt.Errorf("secrets file %s: %w", path, err)
+	}
+
+	if v, ok := values[secretMailAPIKey]; ok {
+		s.MailAPIKey = NewSecret(v)
+	}
+
+	return nil
+}
+
+// parseSecrets reads KEY=VALUE lines. Blank lines and lines starting with # are skipped; the value is the rest
+// of the line, trimmed. An error names the line number and, for a repeated key, the key, but never anything a
+// line holds otherwise: a malformed line may be a secret that lost its key.
+func parseSecrets(data []byte) (map[string]string, error) {
+	values := map[string]string{}
+
+	for i, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		key, value, ok := strings.Cut(line, "=")
+
+		if !ok {
+			return nil, fmt.Errorf("line %d: expected KEY=VALUE", i+1)
+		}
+
+		key = strings.TrimSpace(key)
+
+		if key != secretMailAPIKey {
+			return nil, fmt.Errorf("line %d: unknown key", i+1)
+		}
+
+		if _, dup := values[key]; dup {
+			return nil, fmt.Errorf("line %d: %s is set twice", i+1, key)
+		}
+
+		values[key] = strings.TrimSpace(value)
+	}
+
+	return values, nil
+}

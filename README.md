@@ -6,9 +6,14 @@ service builds the plugin in an isolated container, checks the result, and puts 
 admin approves it, the version goes into an unsigned draft of the repository's index, which the publisher checks and
 signs with mndw's own command.
 
-**State: in development.** The service is not running and this repository holds only its setup: the Go module, the
-checks and the CI workflows. There is nothing to install or deploy yet; the rest of this page describes what the
-service is meant to be.
+**State: in development.** Only the skeleton of the service exists: settings, the SQLite store with its migrations,
+the web layer (security headers, request log, error pages, `/healthz`), the development mail outbox and the English and
+Russian text catalog. There are no accounts, plugins or builds yet, and nothing to install or deploy; the rest of this
+page describes what the service is meant to be.
+
+To look at the skeleton, run `go run ./cmd/mndw-authors --dev` and open <http://127.0.0.1:8080/>. Development mode uses a
+temporary database and writes letters to files; without `--dev` the service needs a data folder, an https address and a
+config file (see `AGENTS.md`).
 
 ## What it is not
 
@@ -22,8 +27,8 @@ service is meant to be.
 
 This repository has its own Go module, `github.com/eralde/mndw-authors`. It will reuse mndw's shared Go code
 (`github.com/eralde/mndw/daemon/contracts-go`: manifest validation and, once mndw moves them there, the index format
-and its checks) as a normal Go module download, and the `mndw` commands will come from npm (`@mndw/cli`). Nothing is
-required in `go.mod` yet. There will be no copied code and no submodule, so the service will judge a plugin by the
+and its checks) as a normal Go module download, and the `mndw` commands will come from npm (`@mndw/cli`). `go.mod` does
+not require them yet. There will be no copied code and no submodule, so the service will judge a plugin by the
 same rules a device does.
 
 ## Checks

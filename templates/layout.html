@@ -1,0 +1,17 @@
+{{define "layout"}}<!doctype html>
+<html lang="{{.Lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} · {{.T "site.name"}}</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="site-header"><a href="/">{{.T "site.name"}}</a></header>
+<main>
+{{template "content" .}}
+</main>
+<footer class="site-footer">{{.T "site.footer"}}</footer>
+</body>
+</html>
+{{end}}

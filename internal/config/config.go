@@ -1,0 +1,335 @@
+// Package config reads the service's settings.
+//
+// The order, from the weakest source to the strongest:
+//
+//  1. built-in defaults;
+//  2. the config file (JSON, --config), which holds no secrets;
+//  3. the secrets file (KEY=VALUE lines, --secrets), the only source of secrets: a flag would show a secret in
+//     the process list, and the config file may be copied around or shown in a bug report;
+//  4. flags, which override the config file for the settings that have one.
+//
+// Config file keys: listen, base_url, data_dir, outbox_dir, mail_from. Secrets file keys: MAIL_API_KEY. Flags: see
+// Usage. The shutdown time and the request body cap are constants of the program, not settings.
+//
+// Development settings (a temporary database, letters written to a folder, plain http) need --dev, and --dev
+// is a flag only: a config file that carried it could be copied to the server by mistake. Without --dev these
+// settings are refused, not ignored.
+package config
+
+import (
+	"bytes"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/mail"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+const (
+	// DefaultListen is where the service listens when nothing else is set.
+	DefaultListen = "127.0.0.1:8080"
+	// DatabaseFile is the SQLite file inside the data folder.
+	DatabaseFile = "authors.db"
+
+	// The reserved .invalid top-level domain cannot be a real address.
+	devMailFrom = "mndw authors (development) <authors@localhost.invalid>"
+
+	secretMailAPIKey = "MAIL_API_KEY"
+)
+
+// Settings is everything the service needs to start.
+type Settings struct {
+	// Dev turns on the development settings. It is set by the --dev flag only.
+	Dev bool
+	// Listen is the address the web server binds, host:port.
+	Listen string
+	// BaseURL is the public address, scheme and host only. It is https unless Dev is set.
+	BaseURL string
+	// DataDir holds the database. Empty means a temporary folder, which only Dev allows.
+	DataDir string
+	// OutboxDir is where letters are written as .eml files. Only Dev allows it; empty in Dev means a folder
+	// inside the data folder.
+	OutboxDir string
+	// MailFrom is the sender address of every letter.
+	MailFrom string
+	// MailAPIKey is the mail provider's key.
+	MailAPIKey Secret
+}
+
+// fileSettings is the config file. A pointer tells "not in the file" from a zero value.
+type fileSettings struct {
+	Listen    *string `json:"listen"`
+	BaseURL   *string `json:"base_url"`
+	DataDir   *string `json:"data_dir"`
+	OutboxDir *string `json:"outbox_dir"`
+	MailFrom  *string `json:"mail_from"`
+}
+
+// newFlagSet builds the flag set for both Load and Usage.
+func newFlagSet() *flag.FlagSet {
+	fs := flag.NewFlagSet("mndw-authors", flag.ContinueOnError)
+
+	fs.SetOutput(io.Discard)
+
+	fs.Bool("dev", false, "development mode: temporary database, letters as files, plain http on a loopback address")
+	fs.String("config", "", "path of the config file (JSON)")
+	fs.String("secrets", "", "path of the secrets file (KEY=VALUE lines, mode 0600)")
+	fs.String("listen", "", "address to listen on, host:port (default "+DefaultListen+")")
+	fs.String("base-url", "", "public address, https://host (plain http only with --dev)")
+	fs.String("data-dir", "", "folder of the database (required without --dev)")
+	fs.String("outbox-dir", "", "folder for letters as .eml files (--dev only)")
+
+	return fs
+}
+
+// Usage is the help text for --help.
+func Usage() string {
+	fs := newFlagSet()
+
+	var out bytes.Buffer
+
+	fs.SetOutput(&out)
+
+	out.WriteString("Usage: mndw-authors [flags]\n\nFlags override the config file; secrets come from the secrets file only.\n\n")
+	fs.PrintDefaults()
+
+	return out.String()
+}
+
+// Load reads the settings from the command line arguments (without the program name) and the files they name.
+// The error lists every problem it found and never contains a secret value.
+func Load(args []string) (Settings, error) {
+	fs := newFlagSet()
+
+	if err := fs.Parse(args); err != nil {
+		return Settings{}, err
+	}
+
+	if fs.NArg() > 0 {
+		return Settings{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+
+	flags := map[string]string{}
+
+	fs.Visit(func(f *flag.Flag) {
+		flags[f.Name] = f.Value.String()
+	})
+
+	s := Settings{
+		Listen: DefaultListen,
+	}
+
+	if path := flags["config"]; path != "" {
+		if err := applyConfigFile(&s, path); err != nil {
+			return Settings{}, err
+		}
+	}
+
+	if path := flags["secrets"]; path != "" {
+		if err := applySecretsFile(&s, path); err != nil {
+			return Settings{}, err
+		}
+	}
+
+	s.Dev = flags["dev"] == "true"
+
+	if v, ok := flags["listen"]; ok {
+		s.Listen = v
+	}
+
+	if v, ok := flags["base-url"]; ok {
+		s.BaseURL = v
+	}
+
+	if v, ok := flags["data-dir"]; ok {
+		s.DataDir = v
+	}
+
+	if v, ok := flags["outbox-dir"]; ok {
+		s.OutboxDir = v
+	}
+
+	if err := s.finish(); err != nil {
+		return Settings{}, err
+	}
+
+	return s, nil
+}
+
+func applyConfigFile(s *Settings, path string) error {
+	data, _, err := readFile(path)
+	if err != nil {
+		return fmt.Errorf("config file: %w", err)
+	}
+
+	var f fileSettings
+
+	if err := decodeStrict(data, &f); err != nil {
+		return fmt.Errorf("config file %s: %w", path, err)
+	}
+
+	setString(&s.Listen, f.Listen)
+	setString(&s.BaseURL, f.BaseURL)
+	setString(&s.DataDir, f.DataDir)
+	setString(&s.OutboxDir, f.OutboxDir)
+	setString(&s.MailFrom, f.MailFrom)
+
+	return nil
+}
+
+func setString(dst *string, src *string) {
+	if src != nil {
+		*dst = *src
+	}
+}
+
+// finish applies the defaults that depend on other settings, then checks everything and reports all problems.
+func (s *Settings) finish() error {
+	if s.Dev {
+		if s.BaseURL == "" {
+			s.BaseURL = "http://" + s.Listen
+		}
+
+		if s.MailFrom == "" {
+			s.MailFrom = devMailFrom
+		}
+	}
+
+	var problems []error
+
+	add := func(format string, args ...any) {
+		problems = append(problems, fmt.Errorf(format, args...))
+	}
+
+	if err := checkListen(s.Listen, s.Dev); err != nil {
+		add("listen: %v", err)
+	}
+
+	base, err := normalizeBaseURL(s.BaseURL)
+
+	switch {
+	case err != nil:
+		add("base_url: %v", err)
+	case !s.Dev && !strings.HasPrefix(base, "https://"):
+		add("base_url: %q is not https; plain http is a development setting and needs --dev", s.BaseURL)
+	default:
+		s.BaseURL = base
+	}
+
+	if s.MailFrom == "" {
+		add("mail_from: required")
+	} else if _, err := mail.ParseAddress(s.MailFrom); err != nil {
+		add("mail_from: not an address")
+	}
+
+	if s.Dev {
+		if s.DataDir != "" {
+			abs, err := filepath.Abs(s.DataDir)
+			if err != nil {
+				add("data_dir: %v", err)
+			} else {
+				s.DataDir = abs
+			}
+		}
+
+		if s.OutboxDir != "" {
+			abs, err := filepath.Abs(s.OutboxDir)
+			if err != nil {
+				add("outbox_dir: %v", err)
+			} else {
+				s.OutboxDir = abs
+			}
+		}
+	} else {
+		switch {
+		case s.DataDir == "":
+			add("data_dir: required without --dev (a temporary database is a development setting)")
+		case !filepath.IsAbs(s.DataDir):
+			add("data_dir: must be an absolute path")
+		}
+
+		if s.OutboxDir != "" {
+			add("outbox_dir: letters as files are a development setting and need --dev")
+		}
+	}
+
+	return errors.Join(problems...)
+}
+
+// checkListen requires host:port; in development the host must be a loopback address, because that mode
+// accepts settings that are unsafe on a network.
+func checkListen(addr string, dev bool) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return errors.New("must be host:port")
+	}
+
+	if n, err := strconv.Atoi(port); err != nil || n < 0 || n > 65535 {
+		return errors.New("port must be a number from 0 to 65535")
+	}
+
+	if !dev {
+		return nil
+	}
+
+	if host == "localhost" {
+		return nil
+	}
+
+	if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+		return errors.New("--dev listens on a loopback address only (127.0.0.1, ::1 or localhost)")
+	}
+
+	return nil
+}
+
+// normalizeBaseURL keeps scheme and host and drops a trailing slash.
+func normalizeBaseURL(raw string) (string, error) {
+	if raw == "" {
+		return "", errors.New("required")
+	}
+
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", errors.New("not a valid address")
+	}
+
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", errors.New("must start with https:// (or http:// with --dev)")
+	}
+
+	if u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("must be scheme and host only, such as https://example.org")
+	}
+
+	return u.Scheme + "://" + u.Host, nil
+}
+
+// readFile opens a file and returns its content and mode, reading from the opened file so the mode that was
+// checked is the file that was read.
+func readFile(path string) ([]byte, os.FileMode, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return nil, 0, err
+	}
+
+	return data, info.Mode(), nil
+}

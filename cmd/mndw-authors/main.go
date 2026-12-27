@@ -1,0 +1,169 @@
+// Command mndw-authors is the authors' service for the mndw plugin repository.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/eralde/mndw-authors/internal/clock"
+	"github.com/eralde/mndw-authors/internal/config"
+	"github.com/eralde/mndw-authors/internal/i18n"
+	"github.com/eralde/mndw-authors/internal/mail"
+	"github.com/eralde/mndw-authors/internal/store"
+	"github.com/eralde/mndw-authors/internal/web"
+)
+
+const (
+	// shutdownTimeout is how long a stopping service waits for running requests before it cuts them.
+	shutdownTimeout = 20 * time.Second
+	// maxBodyBytes caps a request body: forms are small and this service takes no uploads.
+	maxBodyBytes int64 = 1 << 20
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+
+	// Once the first signal arrived, give the signals back to the system: a second one ends the process at once
+	// instead of waiting for the shutdown time.
+	context.AfterFunc(ctx, stop)
+
+	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr, nil)
+
+	stop()
+	os.Exit(code)
+}
+
+// run starts the service and returns the exit code once ctx ends and everything is stopped. ready, when set, is
+// called with the address the server listens on, after the listener is open.
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, ready func(addr string)) int {
+	settings, err := config.Load(args)
+	if errors.Is(err, flag.ErrHelp) {
+		_, _ = fmt.Fprint(stdout, config.Usage())
+
+		return 0
+	}
+
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "mndw-authors: %v\n", err)
+
+		return 2
+	}
+
+	logger := slog.New(slog.NewTextHandler(stderr, nil))
+
+	if err := serve(ctx, settings, logger, ready); err != nil {
+		logger.Error("the service stopped with an error", "err", err)
+
+		return 1
+	}
+
+	return 0
+}
+
+func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, ready func(addr string)) error {
+	dataDir := settings.DataDir
+
+	if dataDir == "" {
+		// Only --dev gets here: config.Load refuses a missing data folder otherwise.
+		tmp, err := os.MkdirTemp("", "mndw-authors-dev-")
+		if err != nil {
+			return fmt.Errorf("create the temporary data folder: %w", err)
+		}
+
+		defer func() { _ = os.RemoveAll(tmp) }()
+
+		dataDir = tmp
+	}
+
+	if settings.Dev {
+		logger.Warn("development mode: plain http, letters are written to files, the database is not kept unless --data-dir is set")
+	}
+
+	if err := prepareOutbox(settings, dataDir, logger); err != nil {
+		return err
+	}
+
+	catalog, err := i18n.Load()
+	if err != nil {
+		return err
+	}
+
+	db, err := store.Open(ctx, filepath.Join(dataDir, config.DatabaseFile))
+	if err != nil {
+		return err
+	}
+
+	// The database closes last: after the server has stopped taking and finishing requests.
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			logger.Error("close the database", "err", closeErr)
+		}
+	}()
+
+	site, err := web.New(web.Config{
+		Logger:       logger,
+		Catalog:      catalog,
+		Database:     db,
+		MaxBodyBytes: maxBodyBytes,
+		LocalOnly:    settings.Dev,
+	})
+	if err != nil {
+		return err
+	}
+
+	ln, err := net.Listen("tcp", settings.Listen)
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+
+	logger.Info("listening", "addr", ln.Addr().String(), "base_url", settings.BaseURL)
+
+	if ready != nil {
+		ready(ln.Addr().String())
+	}
+
+	err = web.Serve(ctx, ln, site.Handler(), web.ServeOptions{
+		Logger:          logger,
+		ShutdownTimeout: shutdownTimeout,
+	})
+	if errors.Is(err, web.ErrShutdownTimeout) {
+		logger.Warn("stopping: some requests were cut", "err", err)
+
+		return nil
+	}
+
+	return err
+}
+
+// prepareOutbox creates the folder of the development outbox and says where it is. Nothing sends letters yet; the
+// pages that do will build their sender from this folder.
+func prepareOutbox(settings config.Settings, dataDir string, logger *slog.Logger) error {
+	if !settings.Dev {
+		return nil
+	}
+
+	dir := settings.OutboxDir
+
+	if dir == "" {
+		dir = filepath.Join(dataDir, "outbox")
+	}
+
+	outbox, err := mail.NewOutbox(dir, settings.MailFrom, clock.System{})
+	if err != nil {
+		return err
+	}
+
+	logger.Info("letters are written to files", "dir", outbox.Dir())
+
+	return nil
+}

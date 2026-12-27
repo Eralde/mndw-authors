@@ -1,0 +1,173 @@
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const secretValue = "s3cret-value-1234"
+
+func writeFile(t *testing.T, name, content string, mode os.FileMode) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), name)
+
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		t.Fatal(err)
+	}
+
+	return path
+}
+
+func TestLoadDevAloneNeedsNothingElse(t *testing.T) {
+	s, err := Load([]string{"--dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !s.Dev || s.DataDir != "" || s.OutboxDir != "" {
+		t.Errorf("a temporary database and the default outbox are expected: %+v", s)
+	}
+
+	if s.BaseURL != "http://"+DefaultListen || s.MailFrom == "" {
+		t.Errorf("development defaults are missing: %+v", s)
+	}
+}
+
+func TestLoadOrder(t *testing.T) {
+	configPath := writeFile(t, "config.json", `{
+		"listen": "127.0.0.1:9000",
+		"base_url": "https://from-file.example.org/",
+		"data_dir": "/var/lib/from-file",
+		"mail_from": "authors@example.org"
+	}`, 0o644)
+	secretsPath := writeFile(t, "secrets.env", "# comment\n\nMAIL_API_KEY = "+secretValue+"\n", 0o600)
+
+	s, err := Load([]string{"--config", configPath, "--secrets", secretsPath, "--listen", "127.0.0.1:9100"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if s.Listen != "127.0.0.1:9100" {
+		t.Errorf("a flag must beat the config file, got listen %q", s.Listen)
+	}
+
+	if s.BaseURL != "https://from-file.example.org" || s.DataDir != "/var/lib/from-file" {
+		t.Errorf("the config file must beat the defaults (and lose its trailing slash): %+v", s)
+	}
+
+	if s.MailAPIKey.Reveal() != secretValue {
+		t.Error("the secrets file must provide the key")
+	}
+}
+
+func TestLoadRefuses(t *testing.T) {
+	prod := []string{"--base-url", "https://authors.example.org", "--data-dir", "/var/lib/mndw-authors"}
+	worldReadable := writeFile(t, "secrets.env", "MAIL_API_KEY="+secretValue+"\n", 0o644)
+	groupReadable := writeFile(t, "secrets.env", "MAIL_API_KEY="+secretValue+"\n", 0o640)
+	secretWithoutKey := writeFile(t, "secrets.env", secretValue+"\n", 0o600)
+	unknownKey := writeFile(t, "secrets.env", secretValue+"=x\n", 0o600)
+	devInFile := writeFile(t, "config.json", `{"dev": true}`, 0o644)
+	secretInFile := writeFile(t, "config.json", `{"mail_api_key": "`+secretValue+`"}`, 0o644)
+
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"production has no data folder", []string{"--base-url", "https://a.example.org"}, "data_dir: required without --dev"},
+		{"production has no base address", []string{"--data-dir", "/var/lib/x"}, "base_url: required"},
+		{"production over plain http", []string{"--base-url", "http://a.example.org", "--data-dir", "/var/lib/x"}, "needs --dev"},
+		{"production with an outbox", append([]string{"--outbox-dir", "/tmp/outbox"}, prod...), "outbox_dir"},
+		{"production with a relative data folder", []string{"--base-url", "https://a.example.org", "--data-dir", "x"}, "absolute"},
+		{"development on a public address", []string{"--dev", "--listen", "0.0.0.0:8080"}, "loopback"},
+		{"development on all interfaces", []string{"--dev", "--listen", ":8080"}, "loopback"},
+		{"--dev in the config file", append([]string{"--config", devInFile}, prod...), `unknown field "dev"`},
+		{"a secret in the config file", append([]string{"--config", secretInFile}, prod...), "unknown field"},
+		{"a secrets file the world can read", append([]string{"--secrets", worldReadable}, prod...), "chmod 600"},
+		{"a secrets file the group can read", append([]string{"--secrets", groupReadable}, prod...), "chmod 600"},
+		{"a secrets line without a key", append([]string{"--secrets", secretWithoutKey}, prod...), "line 1: expected KEY=VALUE"},
+		{"a secrets file with an unknown key", append([]string{"--secrets", unknownKey}, prod...), "line 1: unknown key"},
+		{"a bad listen address", []string{"--dev", "--listen", "nonsense"}, "host:port"},
+		{"an unexpected argument", []string{"--dev", "extra"}, "unexpected argument"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Load(tc.args)
+			if err == nil {
+				t.Fatal("expected a refusal")
+			}
+
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %q does not say %q", err, tc.want)
+			}
+
+			if strings.Contains(err.Error(), secretValue) {
+				t.Errorf("the error shows a secret: %q", err)
+			}
+		})
+	}
+}
+
+func TestLoadProductionAccepted(t *testing.T) {
+	s, err := Load([]string{
+		"--base-url", "https://authors.example.org",
+		"--data-dir", "/var/lib/mndw-authors",
+		"--config", writeFile(t, "config.json", `{"mail_from": "authors@example.org"}`, 0o644),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if s.Dev || s.BaseURL != "https://authors.example.org" {
+		t.Errorf("unexpected settings: %+v", s)
+	}
+}
+
+func TestLoadHelp(t *testing.T) {
+	_, err := Load([]string{"--help"})
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("want flag.ErrHelp, got %v", err)
+	}
+
+	if !strings.Contains(Usage(), "--dev") {
+		t.Error("the usage text must list the flags")
+	}
+}
+
+func TestSecretIsNeverPrinted(t *testing.T) {
+	s := Settings{MailAPIKey: NewSecret(secretValue), Listen: DefaultListen}
+
+	var logged bytes.Buffer
+
+	slog.New(slog.NewTextHandler(&logged, nil)).Info("settings", "settings", s, "key", s.MailAPIKey)
+
+	asJSON, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	outputs := []string{
+		fmt.Sprintf("%v", s),
+		fmt.Sprintf("%+v", s),
+		fmt.Sprintf("%#v", s),
+		fmt.Sprintf("%s %q %x", s.MailAPIKey, s.MailAPIKey, s.MailAPIKey),
+		string(asJSON),
+		logged.String(),
+	}
+
+	for _, out := range outputs {
+		if strings.Contains(out, secretValue) {
+			t.Errorf("a secret was printed: %q", out)
+		}
+	}
+}
