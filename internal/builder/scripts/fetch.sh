@@ -18,7 +18,6 @@
 set -eu
 
 work=${MNDW_WORK:-/work}
-in=${MNDW_IN:-/mndw/in}
 
 url=$1
 tag=$2
