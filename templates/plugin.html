@@ -8,8 +8,34 @@
 </dl>
 {{if .Data.Plugin.ApprovedAt}}
 <p class="notice">{{.T "plugins.approved"}}</p>
-{{else}}
+{{else if not .Data.OpenSubmission}}
 <p class="notice">{{.T "plugins.hold_until" .Data.Plugin.HoldExpiresLabel}}</p>
+{{end}}
+<h2>{{.T "submission.new_title"}}</h2>
+{{if .Data.SubmitMessageKey}}<p class="notice" role="alert">{{if eq .Data.SubmitMessageKey "submission.daily_limit"}}{{.T .Data.SubmitMessageKey .Data.SubmissionsPerDay}}{{else}}{{.T .Data.SubmitMessageKey}}{{end}}</p>{{end}}
+{{if .Data.OpenSubmission}}
+<p class="notice">{{.T "submission.in_progress"}} <a href="/plugins/{{.Data.ID}}/submissions/{{.Data.OpenSubmission.ID}}">{{.Data.OpenSubmission.Tag}}</a></p>
+{{else if not .Data.BuildsOn}}
+<p class="notice">{{.T "submission.builds_off"}}</p>
+{{else}}
+<form method="post" action="/plugins/{{.Data.ID}}/submissions" class="stacked">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<label for="submission-tag">{{.T "submission.tag"}}</label>
+<input id="submission-tag" name="tag" type="text" value="{{.Data.Tag}}" maxlength="128" required autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="submission-tag-help{{if .Data.TagErrorKey}} submission-tag-error{{end}}" {{if .Data.TagErrorKey}}aria-invalid="true"{{end}}>
+<p id="submission-tag-help" class="field-help">{{.T "submission.tag_rule"}}</p>
+{{if .Data.TagErrorKey}}<p id="submission-tag-error" class="field-error" role="alert">{{.T .Data.TagErrorKey}}</p>{{end}}
+<button type="submit">{{.T "submission.submit"}}</button>
+</form>
+{{end}}
+{{if .Data.Submissions}}
+<h3>{{.T "submission.list_title"}}</h3>
+<ul>
+{{range .Data.Submissions}}
+<li><a href="/plugins/{{$.Data.ID}}/submissions/{{.ID}}">{{.Tag}}</a> — {{$.T (printf "submission.state.%s" .State)}}, {{.CreatedLabel}}</li>
+{{end}}
+</ul>
+{{else}}
+<p>{{.T "submission.list_empty"}}</p>
 {{end}}
 <h2>{{.T "plugins.edit_title"}}</h2>
 <form method="post" action="/plugins/{{.Data.ID}}" class="stacked">
@@ -31,7 +57,9 @@
 {{if .Data.LicenseErrorKey}}<p id="plugin-license-error" class="field-error" role="alert">{{.T .Data.LicenseErrorKey}}</p>{{end}}
 <button type="submit">{{.T "plugins.save"}}</button>
 </form>
-{{if not .Data.Plugin.ApprovedAt}}
+{{if .Data.OpenSubmission}}
+<p>{{.T "plugins.release_open"}}</p>
+{{else if not .Data.Plugin.ApprovedAt}}
 <form method="post" action="/plugins/{{.Data.ID}}/release">
 <input type="hidden" name="csrf_token" value="{{.CSRF}}">
 <p>{{.T "plugins.release_note"}}</p>

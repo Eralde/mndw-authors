@@ -19,6 +19,8 @@ func (s *Service) Register(site *web.Server) {
 	site.Handle("GET /plugins/{id}", web.RequireAccount(http.HandlerFunc(s.getPlugin)))
 	site.Handle("POST /plugins/{id}", web.RequireAccount(http.HandlerFunc(s.postPlugin)))
 	site.Handle("POST /plugins/{id}/release", web.RequireAccount(http.HandlerFunc(s.postRelease)))
+
+	s.registerSubmissions(site)
 }
 
 type formData struct {
@@ -38,6 +40,15 @@ type formData struct {
 	Plugins          []Plugin
 	Plugin           Plugin
 	IsNew            bool
+
+	// The part of the plugin page that submits and lists versions.
+	Tag               string
+	TagErrorKey       string
+	SubmitMessageKey  string
+	BuildsOn          bool
+	SubmissionsPerDay int
+	Submissions       []SubmissionRow
+	OpenSubmission    *SubmissionRow
 }
 
 func (s *Service) getList(w http.ResponseWriter, r *http.Request) {
@@ -170,6 +181,12 @@ func (s *Service) postRelease(w http.ResponseWriter, r *http.Request) {
 		form.MessageKey = "plugins.release_approved"
 
 		s.render(w, r, http.StatusConflict, "plugin", "plugins.plugin_title", form)
+	case errors.Is(err, ErrSubmissionOpen):
+		// A build is using the name; it would lose it half way.
+		form := pluginForm(plugin)
+		form.MessageKey = "plugins.release_open"
+
+		s.render(w, r, http.StatusConflict, "plugin", "plugins.plugin_title", form)
 	case err != nil:
 		s.fail(w, r, account.ID, "release plugin registration", err)
 	default:
@@ -246,6 +263,10 @@ func (s *Service) registrationFailed(w http.ResponseWriter, r *http.Request, acc
 func (s *Service) render(w http.ResponseWriter, r *http.Request, status int, name, title string, data formData) {
 	data.Licenses = licenses
 	data.MaxRegistrations = maxRegistrations
+
+	if name == "plugin" {
+		s.fillSubmissions(r, &data)
+	}
 
 	s.site.Render(w, r, status, web.View{Name: name, TitleKey: title, Data: data})
 }

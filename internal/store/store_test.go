@@ -675,3 +675,101 @@ func TestTwoOpenersOnOneNewFile(t *testing.T) {
 		}
 	}
 }
+
+// A database of the version before submissions, with an account, a name and builds an operator queued by hand, opens with
+// the current code: everything stays, the builds belong to nobody, and the new table holds only what it should.
+func TestSubmissionsMigrationKeepsOperatorBuildsUnattached(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authors.db")
+	oldFiles := make(map[string]string)
+
+	for _, name := range []string{
+		"0001_accounts.sql",
+		"0002_request_limits.sql",
+		"0003_reset_links.sql",
+		"0004_admin_authentication.sql",
+		"0005_plugin_registrations.sql",
+		"0006_build_jobs.sql",
+		"0007_build_archives.sql",
+	} {
+		data, err := fs.ReadFile(migrationFiles, "migrations/"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		oldFiles[name] = string(data)
+	}
+
+	old := openTest(t, path, source(oldFiles))
+
+	for _, statement := range []string{
+		`INSERT INTO accounts (email, email_key, display_name, display_name_key, author_id, password_hash, created_at)
+			VALUES ('person@example.org', 'person@example.org', 'Person', 'person', 'person-id', 'hash', 123)`,
+		`INSERT INTO plugin_registrations (account_id, name, name_fold, source_url, folder, license, created_at, updated_at)
+			VALUES (1, 'ping', 'ping', 'https://git.example.org/ping', '', 'MIT', 100, 100)`,
+		`INSERT INTO build_jobs (state, source_url, tag, folder, created_at, attempts, finished_at, commit_sha)
+			VALUES ('succeeded', 'https://git.example.org/ping', 'v1', 'p', 1, 1, 2, '` + strings.Repeat("a", 40) + `')`,
+		`INSERT INTO build_jobs (state, source_url, tag, folder, created_at, attempts, finished_at, error_code)
+			VALUES ('failed', 'https://git.example.org/ping', 'v2', 'p', 3, 1, 4, 'build-failed')`,
+	} {
+		if _, err := old.DB().Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	current, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = current.Close() }()
+
+	if count(t, current, "SELECT COUNT(*) FROM accounts") != 1 || count(t, current, "SELECT COUNT(*) FROM plugin_registrations") != 1 ||
+		count(t, current, "SELECT COUNT(*) FROM build_jobs WHERE state IN ('succeeded', 'failed')") != 2 ||
+		count(t, current, "SELECT COUNT(*) FROM plugin_submissions") != 0 {
+		t.Fatal("the account, the name and the operator's builds stay, and no build is given to anybody")
+	}
+
+	insert := func(job int, registration any, outcome, closed any) error {
+		_, execErr := current.DB().Exec(
+			`INSERT INTO plugin_submissions (account_id, registration_id, plugin_name, source_url, folder, license, tag, lang, job_id,
+				created_at, outcome, closed_at) VALUES (1, ?, 'ping', 'https://git.example.org/ping', 'p', 'MIT', 'v1', 'en', ?, 5, ?, ?)`,
+			registration, job, outcome, closed,
+		)
+
+		return execErr
+	}
+
+	if err = insert(1, 1, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, refused := range []struct {
+		why      string
+		job      int
+		reg      any
+		outcome  any
+		closedAt any
+	}{
+		{"a second open submission of one plugin", 2, 1, nil, nil},
+		{"a second submission of one build", 1, nil, "failed", 6},
+		{"a build that does not exist", 99, nil, "failed", 6},
+		{"an outcome with no end time", 2, nil, "failed", nil},
+		{"an end time with no outcome", 2, nil, nil, 6},
+	} {
+		if insertErr := insert(refused.job, refused.reg, refused.outcome, refused.closedAt); insertErr == nil {
+			t.Errorf("the table must refuse %s", refused.why)
+		}
+	}
+
+	if err = insert(2, 1, "failed", 6); err != nil {
+		t.Fatalf("a closed submission does not stop another open one: %v", err)
+	}
+
+	if _, err = current.DB().Exec("DELETE FROM plugin_registrations WHERE id = 1"); err != nil {
+		t.Fatalf("a name can be removed while closed submissions refer to it: %v", err)
+	}
+}

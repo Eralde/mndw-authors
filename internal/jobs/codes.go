@@ -1,5 +1,10 @@
 package jobs
 
+import (
+	"maps"
+	"slices"
+)
+
 // Code is the short, fixed reason a job failed. It is the only failure text that crosses the socket and that is
 // stored: a code never holds a path, an address or any text an author or a container wrote. The pages turn a code
 // into a sentence (English and Russian) from the catalog.
@@ -83,6 +88,11 @@ var failureCodes = map[Code]bool{
 	CodeBuildNoRoom:          true,
 	CodeBuildNoArchive:       true,
 	CodeArchivesTooLarge:     true,
+}
+
+// FailureCodes lists every code a job can fail with, in alphabetical order.
+func FailureCodes() []Code {
+	return slices.Sorted(maps.Keys(failureCodes))
 }
 
 // Valid reports whether c is a failure code of this list. A result with any other code is refused.

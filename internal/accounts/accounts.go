@@ -217,6 +217,16 @@ func (s *Service) sendLater(kind string, limited action, accountID int64, msg ma
 	})
 }
 
+// SendLetter sends a letter that another part of the service wrote, after the caller has answered, with the time limit
+// and the waiting at shutdown of the letters of this service. A service with no sender sends none.
+func (s *Service) SendLetter(kind string, accountID int64, msg mail.Message) {
+	if s.sender == nil {
+		return
+	}
+
+	s.sendLater(kind, 0, accountID, msg)
+}
+
 // mayStartLetter counts a letter that the service really sends against the rules of limited (the whole service's
 // daily budget) and returns what it counted. A full counter or a counter that cannot be used means no letter; the log
 // names the rule (the first time in a window) and nothing is shown to the person.

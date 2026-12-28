@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eralde/mndw-authors/internal/web"
+	"github.com/eralde/mndw-authors/internal/jobs"
 	"github.com/eralde/mndw-authors/internal/web/webtest"
 	"github.com/eralde/mndw/daemon/contracts-go/repository"
 )
@@ -19,28 +19,9 @@ import (
 func newPluginEnv(t *testing.T, reserved ...string) (*webtest.Env, *Service, *int64) {
 	t.Helper()
 
-	currentAccountID := int64(1)
-	env := webtest.New(t, webtest.WithResolver(func(*webtest.Env) web.AccountResolver {
-		return func(http.ResponseWriter, *http.Request) (web.Account, bool, error) {
-			return web.Account{ID: currentAccountID, AuthorID: fmt.Sprintf("author-%d", currentAccountID), CSRFToken: webtest.CSRFToken}, true, nil
-		}
-	}))
+	env := newServiceEnv(t, 1, func(o *Options, _ *jobs.Options) { o.ReservedPluginNames = reserved })
 
-	seedPluginAccount(t, env, 1)
-
-	service, err := New(Options{
-		Store:               env.Store,
-		Clock:               env.Clock,
-		Logger:              env.Logger,
-		ReservedPluginNames: reserved,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	service.Register(env.Web)
-
-	return env, service, &currentAccountID
+	return env.Env, env.svc, env.account
 }
 
 func seedPluginAccount(t *testing.T, env *webtest.Env, id int64) {
@@ -665,8 +646,8 @@ func TestPluginPagesKeepTypedValuesEscapeTextAndUseCheckedLinks(t *testing.T) {
 		t.Fatalf("plugin details must show text safely and link only the checked https address: %d %q", resp.StatusCode, body)
 	}
 
-	if strings.Count(body, `name="csrf_token"`) != 2 || !strings.Contains(body, "yours until "+env.Clock.Now().Add(thirtyDays).UTC().Format("2006-01-02 15:04 UTC")) {
-		t.Fatalf("both forms of the page carry CSRF and the page says when the hold ends: %q", body)
+	if strings.Count(body, `name="csrf_token"`) != 3 || !strings.Contains(body, "yours until "+env.Clock.Now().Add(thirtyDays).UTC().Format("2006-01-02 15:04 UTC")) {
+		t.Fatalf("all three forms of the page carry CSRF and the page says when the hold ends: %q", body)
 	}
 
 	_, list := env.Do(t, http.MethodGet, "/plugins", nil)
@@ -777,7 +758,13 @@ func TestStoredAddressThatFailsTheCheckIsNotALink(t *testing.T) {
 
 func TestPluginPagesRequireASignedInAccount(t *testing.T) {
 	env := webtest.New(t)
-	service, err := New(Options{Store: env.Store, Clock: env.Clock, Logger: env.Logger})
+
+	queue, err := jobs.New(jobs.Options{Store: env.Store, Clock: env.Clock, Logger: env.Logger, Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	service, err := New(Options{Store: env.Store, Clock: env.Clock, Logger: env.Logger, Jobs: queue})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -843,7 +830,7 @@ func TestApprovedNameCannotBeGivenBack(t *testing.T) {
 
 	_, page := env.Do(t, http.MethodGet, fmt.Sprintf("/plugins/%d", id), nil)
 
-	if strings.Contains(page, "/release") || strings.Count(page, `name="csrf_token"`) != 1 {
+	if strings.Contains(page, "/release") || strings.Count(page, `name="csrf_token"`) != 2 {
 		t.Fatalf("the page must not offer to give back an approved name: %q", page)
 	}
 

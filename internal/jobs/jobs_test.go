@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -865,5 +867,128 @@ func TestOpenGivesOnlyWhatASucceededRowKnows(t *testing.T) {
 
 	if _, err := e.svc.Open(ctx, second, FilePatch); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("a patch of a job that was not diffed: %v", err)
+	}
+}
+
+// The queue's own checks run in the caller's transaction, and a rolled-back transaction leaves no job.
+func TestEnqueueInLeavesNothingWhenTheCallerRollsBack(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	tx, err := e.db.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err = e.svc.EnqueueIn(ctx, tx, Request{SourceURL: testURL, Tag: "--bad"}); !errors.Is(err, ErrTagInvalid) {
+		t.Fatalf("the tag is checked with the queue's own function: %v", err)
+	}
+
+	if _, err = e.svc.EnqueueIn(ctx, tx, Request{SourceURL: testURL, Tag: "v1"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err = tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	if lease, takeErr := e.svc.Take(ctx); takeErr != nil || lease != nil {
+		t.Fatalf("a job of a rolled-back transaction must not exist: %v %v", lease, takeErr)
+	}
+}
+
+// Deleting a job takes its archives and lets go of a job that named it as its previous snapshot; a running job loses its
+// lease with its row.
+func TestDeleteInRemovesJobsArchivesAndFolders(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	first := e.enqueue(t)
+	lease := e.take(t)
+
+	if err := e.svc.Finish(ctx, first, lease.Token, success(e, t)); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := e.svc.Enqueue(ctx, Request{SourceURL: testURL, Tag: "v2", Folder: "plugins/ping", PreviousJobID: first})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	running := e.take(t)
+
+	tx, err := e.db.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err = DeleteIn(ctx, tx, []int64{first, second}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err = e.svc.Heartbeat(ctx, second, running.Token, Progress{Stage: StageBuilding}); !errors.Is(err, ErrLeaseLost) && !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a running job whose row is gone loses its lease: %v", err)
+	}
+
+	var rows int
+
+	if err = e.db.DB().QueryRow("SELECT (SELECT COUNT(*) FROM build_jobs) + (SELECT COUNT(*) FROM build_archives)").Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("no job and no archive row stays: %d %v", rows, err)
+	}
+
+	if err = RemoveFiles(e.dir, []int64{first, second, 99}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, id := range []int64{first, second} {
+		if _, statErr := os.Stat(filepath.Join(e.dir, strconv.FormatInt(id, 10))); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("the folder of job %d is gone: %v", id, statErr)
+		}
+	}
+}
+
+func TestFailureCodesAreTheTwentyThreeOfTheTable(t *testing.T) {
+	codes := FailureCodes()
+
+	if len(codes) != 23 || !slices.IsSorted(codes) || len(slices.Compact(slices.Clone(codes))) != 23 {
+		t.Fatalf("got %d codes: %v", len(codes), codes)
+	}
+}
+
+// A folder that cannot be removed does not stop the others, and the error names it.
+func TestRemoveFilesGoesOnAfterAnErrorAndNamesWhatIsLeft(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a folder cannot be made unremovable for root")
+	}
+
+	dir := t.TempDir()
+	locked := filepath.Join(dir, "1", "inner")
+
+	for _, path := range []string{locked, filepath.Join(dir, "2")} {
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(locked, "log.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(locked, 0o500); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	err := RemoveFiles(dir, []int64{1, 2, 3})
+	if err == nil || !strings.Contains(err.Error(), "job 1") || strings.Contains(err.Error(), "job 2") || strings.Contains(err.Error(), "job 3") {
+		t.Fatalf("the error names the one folder that is left: %v", err)
+	}
+
+	if _, statErr := os.Stat(filepath.Join(dir, "2")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("the next folder was removed all the same: %v", statErr)
 	}
 }

@@ -33,7 +33,7 @@ func newJobs(settings config.Settings, db *store.Store, dataDir string, logger *
 
 // serveJobs opens the builder's socket when a worker token is set and serves it until ctx ends. The channel closes
 // when the socket server has stopped; with no token it is already closed and nothing is opened.
-func serveJobs(ctx context.Context, settings config.Settings, db *store.Store, dataDir string, logger *slog.Logger) (<-chan struct{}, error) {
+func serveJobs(ctx context.Context, settings config.Settings, service *jobs.Service, dataDir string, logger *slog.Logger) (<-chan struct{}, error) {
 	stopped := make(chan struct{})
 
 	if !settings.BuilderToken.IsSet() {
@@ -44,13 +44,8 @@ func serveJobs(ctx context.Context, settings config.Settings, db *store.Store, d
 		return stopped, nil
 	}
 
-	service, err := newJobs(settings, db, dataDir, logger)
-	if err != nil {
-		return nil, err
-	}
-
 	// Only the server clears the uploads of a stopped run: the operator commands make a queue too and must not.
-	if err = service.ClearUploads(); err != nil {
+	if err := service.ClearUploads(); err != nil {
 		return nil, err
 	}
 

@@ -9,6 +9,9 @@ import (
 	"time"
 
 	"github.com/eralde/mndw-authors/internal/clock"
+	"github.com/eralde/mndw-authors/internal/i18n"
+	"github.com/eralde/mndw-authors/internal/jobs"
+	"github.com/eralde/mndw-authors/internal/mail"
 	"github.com/eralde/mndw-authors/internal/store"
 	"github.com/eralde/mndw-authors/internal/web"
 	"github.com/eralde/mndw/daemon/contracts-go/repository"
@@ -20,10 +23,15 @@ const (
 	nameHoldLifetime = 30 * 24 * time.Hour
 	maxRegistrations = 10
 
-	// liveRows keeps out the unapproved rows whose 30 days have passed. Reading and changing use it, so a name is free
-	// by the clock whether or not a registration has removed the row yet; only create removes expired rows. The
-	// placeholder is the cutoff: now minus nameHoldLifetime.
-	liveRows = "(approved_at IS NOT NULL OR created_at > ?)"
+	// openSubmission is true for a registration whose plugin has a submission in progress. Such a registration is never
+	// treated as expired and never removed: a build must not lose its name half way.
+	openSubmission = "EXISTS (SELECT 1 FROM plugin_submissions o WHERE o.registration_id = plugin_registrations.id AND o.outcome IS NULL)"
+
+	// liveRows keeps out the unapproved rows whose 30 days have passed and that no submission holds. Reading and
+	// changing use it, so a name is free by the clock whether or not a registration has removed the row yet; only
+	// create removes expired rows. The placeholder is the cutoff: now minus nameHoldLifetime. The columns carry the
+	// table's name, so a query that joins another table can use it.
+	liveRows = "(plugin_registrations.approved_at IS NOT NULL OR plugin_registrations.created_at > ? OR " + openSubmission + ")"
 )
 
 var (
@@ -38,6 +46,16 @@ type Options struct {
 	Clock               clock.Clock
 	Logger              *slog.Logger
 	ReservedPluginNames []string
+	// Jobs is the build queue.
+	Jobs *jobs.Service
+	// BuildsEnabled says that a build server can take jobs (the builder socket is open).
+	BuildsEnabled bool
+	// SubmissionsPerDay is how many versions an account may submit in 24 hours; zero takes the default.
+	SubmissionsPerDay int
+	// Catalog, BaseURL and Letters make the letters of a submission; without a catalog or letters none is sent.
+	Catalog *i18n.Catalog
+	BaseURL string
+	Letters func(kind string, accountID int64, msg mail.Message)
 }
 
 // Service owns plugin registration pages and rows.
@@ -48,6 +66,12 @@ type Service struct {
 	builtins map[string]string
 	reserved map[string]string
 	site     *web.Server
+	jobs     *jobs.Service
+	builds   bool
+	perDay   int
+	catalog  *i18n.Catalog
+	baseURL  string
+	letters  func(kind string, accountID int64, msg mail.Message)
 }
 
 // Plugin is a registration shown to its owner.
@@ -66,8 +90,8 @@ type Plugin struct {
 
 // New builds the registration service.
 func New(opts Options) (*Service, error) {
-	if opts.Store == nil || opts.Clock == nil || opts.Logger == nil {
-		return nil, errors.New("plugins: a store, clock and logger are required")
+	if opts.Store == nil || opts.Clock == nil || opts.Logger == nil || opts.Jobs == nil {
+		return nil, errors.New("plugins: a store, clock, logger and build queue are required")
 	}
 
 	s := &Service{
@@ -76,6 +100,16 @@ func New(opts Options) (*Service, error) {
 		log:      opts.Logger,
 		builtins: map[string]string{},
 		reserved: map[string]string{},
+		jobs:     opts.Jobs,
+		builds:   opts.BuildsEnabled,
+		perDay:   opts.SubmissionsPerDay,
+		catalog:  opts.Catalog,
+		baseURL:  opts.BaseURL,
+		letters:  opts.Letters,
+	}
+
+	if s.perDay <= 0 {
+		s.perDay = defaultSubmissionsPerDay
 	}
 
 	for _, name := range repository.BuiltinPluginNames() {
@@ -139,7 +173,7 @@ func (s *Service) create(ctx context.Context, accountID int64, name, sourceURL, 
 		// The only place that removes expired rows.
 		if _, err := tx.ExecContext(
 			ctx,
-			"DELETE FROM plugin_registrations WHERE approved_at IS NULL AND created_at <= ?",
+			"DELETE FROM plugin_registrations WHERE approved_at IS NULL AND created_at <= ? AND NOT "+openSubmission,
 			s.cutoff(),
 		); err != nil {
 			return fmt.Errorf("plugins: expire registrations: %w", err)
@@ -244,14 +278,27 @@ func (s *Service) update(ctx context.Context, accountID, id int64, sourceURL, fo
 }
 
 func (s *Service) release(ctx context.Context, accountID, id int64) error {
-	return s.inTx(ctx, "release", func(tx *sql.Tx) error {
+	if err := s.jobs.Expire(ctx); err != nil {
+		return err
+	}
+
+	var closed []ended
+
+	err := s.inTx(ctx, "release", func(tx *sql.Tx) error {
 		if err := requireActiveAuthor(ctx, tx, accountID); err != nil {
+			return err
+		}
+
+		// A build that failed and that nobody has looked at yet must not keep the name.
+		var err error
+
+		if closed, err = s.settleIn(ctx, tx, id); err != nil {
 			return err
 		}
 
 		var approvedAt sql.NullInt64
 
-		err := tx.QueryRowContext(
+		err = tx.QueryRowContext(
 			ctx,
 			"SELECT approved_at FROM plugin_registrations WHERE id = ? AND account_id = ? AND "+liveRows,
 			id,
@@ -270,12 +317,23 @@ func (s *Service) release(ctx context.Context, accountID, id int64) error {
 			return ErrNameApproved
 		}
 
+		if err = requireNoOpenSubmission(ctx, tx, id); err != nil {
+			return err
+		}
+
 		if _, err = tx.ExecContext(ctx, "DELETE FROM plugin_registrations WHERE id = ? AND account_id = ?", id, accountID); err != nil {
 			return fmt.Errorf("plugins: delete registration: %w", err)
 		}
 
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	s.sendEnded(ctx, closed)
+
+	return nil
 }
 
 // MarkApproved makes a registration's name permanent after a version has been approved. An expired registration is

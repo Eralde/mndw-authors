@@ -372,3 +372,18 @@ func TestADevelopmentSwitchCannotComeFromAFile(t *testing.T) {
 		t.Fatalf("without the flag the settings are not development: %+v %v", s, err)
 	}
 }
+
+func TestSubmissionsPerDayIsAnOptionalBoundedNumber(t *testing.T) {
+	for file, want := range map[string]int{`{}`: 0, `{"submissions_per_day": 4}`: 4} {
+		settings, err := Load([]string{"--dev", "--config", writeFile(t, "limit.json", file, 0o644)})
+		if err != nil || settings.SubmissionsPerDay != want {
+			t.Errorf("%s: got %d, %v", file, settings.SubmissionsPerDay, err)
+		}
+	}
+
+	for _, file := range []string{`{"submissions_per_day": 0}`, `{"submissions_per_day": -1}`, `{"submissions_per_day": 1001}`, `{"submissions_per_day": "ten"}`} {
+		if _, err := Load([]string{"--dev", "--config", writeFile(t, "limit.json", file, 0o644)}); err == nil {
+			t.Errorf("%s must be refused", file)
+		}
+	}
+}

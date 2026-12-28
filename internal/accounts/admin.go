@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/eralde/mndw-authors/internal/clock"
+	"github.com/eralde/mndw-authors/internal/jobs"
 	"github.com/eralde/mndw-authors/internal/store"
 )
 
@@ -26,6 +27,8 @@ type ManagementOptions struct {
 	Logger  *slog.Logger
 	TOTPKey []byte
 	Dev     bool
+	// JobsDir is the folder of the build jobs' files. Deleting an account removes the folders of its builds there.
+	JobsDir string
 }
 
 // Management applies account role, block, delete, export, and authenticator operations.
@@ -35,6 +38,7 @@ type Management struct {
 	log   *slog.Logger
 	key   []byte
 	dev   bool
+	jobs  string
 }
 
 // NewManagement builds account operations for the server command and request handlers.
@@ -57,7 +61,7 @@ func NewManagement(opts ManagementOptions) (*Management, error) {
 		return nil, errors.New("accounts: ADMIN_TOTP_KEY must not use the development key")
 	}
 
-	management := &Management{db: opts.Store, clock: opts.Clock, log: opts.Logger, key: key, dev: opts.Dev}
+	management := &Management{db: opts.Store, clock: opts.Clock, log: opts.Logger, key: key, dev: opts.Dev, jobs: opts.JobsDir}
 
 	if err := management.logUnreadableTOTPSecrets(context.Background()); err != nil {
 		return nil, err
@@ -438,6 +442,11 @@ func (m *Management) DeleteAccount(ctx context.Context, target string) (int64, e
 		}
 	}
 
+	builds, err := removeSubmissions(ctx, tx, account.id)
+	if err != nil {
+		return account.id, err
+	}
+
 	if _, err = tx.ExecContext(
 		ctx,
 		"DELETE FROM plugin_registrations WHERE account_id = ? AND approved_at IS NULL",
@@ -469,7 +478,53 @@ func (m *Management) DeleteAccount(ctx context.Context, target string) (int64, e
 		return account.id, fmt.Errorf("finish account deletion: %w", err)
 	}
 
+	// The rows are gone and with them every lease, so nothing can write into these folders any more.
+	if m.jobs != "" {
+		if err = jobs.RemoveFiles(m.jobs, builds); err != nil {
+			return account.id, fmt.Errorf("the account is deleted, but these files of its builds are left: %w", err)
+		}
+	}
+
 	return account.id, nil
+}
+
+// removeSubmissions deletes the account's submissions and the build jobs they own (rows, logs, snapshots, archives),
+// also a job that is running: its builder finds no lease at the next heartbeat and stops. It returns the job numbers,
+// whose folders the caller removes after the commit. A job that no submission owns (one an operator queued) is not
+// touched.
+func removeSubmissions(ctx context.Context, tx *sql.Tx, accountID int64) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT job_id FROM plugin_submissions WHERE account_id = ? ORDER BY id", accountID)
+	if err != nil {
+		return nil, fmt.Errorf("read the builds of the account: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	var ids []int64
+
+	for rows.Next() {
+		var id int64
+
+		if err = rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("read the builds of the account: %w", err)
+		}
+
+		ids = append(ids, id)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("read the builds of the account: %w", err)
+	}
+
+	if _, err = tx.ExecContext(ctx, "DELETE FROM plugin_submissions WHERE account_id = ?", accountID); err != nil {
+		return nil, fmt.Errorf("remove the submissions of the account: %w", err)
+	}
+
+	if err = jobs.DeleteIn(ctx, tx, ids); err != nil {
+		return nil, fmt.Errorf("remove the build jobs of the account: %w", err)
+	}
+
+	return ids, nil
 }
 
 type accountExport struct {
@@ -479,6 +534,7 @@ type accountExport struct {
 	ResetLinks          []exportedResetLink          `json:"reset_links"`
 	RequestLimits       []exportedRequestLimit       `json:"request_limits"`
 	PluginRegistrations []exportedPluginRegistration `json:"plugin_registrations"`
+	PluginSubmissions   []exportedPluginSubmission   `json:"plugin_submissions"`
 	Omitted             []omittedExportField         `json:"omitted_fields"`
 }
 
@@ -537,37 +593,72 @@ type omittedExportField struct {
 	Reason string `json:"reason"`
 }
 
-// buildJobColumns are the columns of the build queue. A job holds no account: it names a repository and a tag and
-// nothing that identifies a person beyond the address of the repository, which the registration (exported with its
-// account) already holds. The submission that refers to a job is the owner of that link.
-var buildJobColumns = []string{
-	"id", "state", "source_url", "tag", "folder", "previous_job_id", "created_at", "attempts", "lease_hash",
-	"lease_expires_at", "attempt_started_at", "finished_at", "stage", "commit_sha", "error_code", "log_size",
-	"log_truncated", "snapshot_size", "snapshot_sha256", "diffed", "patch_size", "patch_truncated", "lock_size",
-	"lock_truncated", "plugin_name", "plugin_version",
+// exportedPluginSubmission is a version the account submitted with the build that belongs to it. The build's log and
+// files are not in the export: the log is shown on the submission's page and the files are the author's own build; the
+// export lists what the service keeps and how large it is.
+type exportedPluginSubmission struct {
+	ID             int64         `json:"id" db:"id"`
+	RegistrationID *int64        `json:"plugin_registration_id,omitempty" db:"registration_id"`
+	PluginName     string        `json:"plugin_name" db:"plugin_name"`
+	SourceURL      string        `json:"source_url" db:"source_url"`
+	Folder         string        `json:"folder" db:"folder"`
+	License        string        `json:"license" db:"license"`
+	Tag            string        `json:"tag" db:"tag"`
+	Language       string        `json:"letter_language" db:"lang"`
+	JobID          int64         `json:"build_job_id" db:"job_id"`
+	CreatedAt      int64         `json:"created_at_unix_microseconds" db:"created_at"`
+	Outcome        string        `json:"outcome,omitempty" db:"outcome"`
+	ClosedAt       *int64        `json:"closed_at_unix_microseconds,omitempty" db:"closed_at"`
+	Build          exportedBuild `json:"build"`
 }
 
-// buildArchiveColumns are the columns of the archives a build left: a target, a size and a digest of a file, no person.
-var buildArchiveColumns = []string{"job_id", "target", "size", "sha256"}
+type exportedBuild struct {
+	ID             int64                  `json:"id" db:"id"`
+	State          string                 `json:"state" db:"state"`
+	CreatedAt      int64                  `json:"created_at_unix_microseconds" db:"created_at"`
+	Attempts       int                    `json:"attempts" db:"attempts"`
+	FinishedAt     *int64                 `json:"finished_at_unix_microseconds,omitempty" db:"finished_at"`
+	Stage          string                 `json:"stage,omitempty" db:"stage"`
+	Commit         string                 `json:"commit,omitempty" db:"commit_sha"`
+	ErrorCode      string                 `json:"error_code,omitempty" db:"error_code"`
+	LogSize        int64                  `json:"log_size_bytes" db:"log_size"`
+	LogTruncated   bool                   `json:"log_start_missing" db:"log_truncated"`
+	SnapshotSize   int64                  `json:"snapshot_size_bytes" db:"snapshot_size"`
+	SnapshotSHA256 string                 `json:"snapshot_sha256,omitempty" db:"snapshot_sha256"`
+	PluginName     string                 `json:"built_plugin_name,omitempty" db:"plugin_name"`
+	PluginVersion  string                 `json:"built_plugin_version,omitempty" db:"plugin_version"`
+	Archives       []exportedBuildArchive `json:"archives"`
+}
+
+type exportedBuildArchive struct {
+	Target string `json:"target" db:"target"`
+	Size   int64  `json:"size_bytes" db:"size"`
+	SHA256 string `json:"sha256" db:"sha256"`
+}
+
+// buildJobOmitted are the columns of a build job that are the queue's own state and say nothing about the account.
+var buildJobOmitted = []string{
+	"previous_job_id", "lease_hash", "lease_expires_at", "attempt_started_at", "diffed", "patch_size", "patch_truncated",
+	"lock_size", "lock_truncated",
+}
 
 var baseAccountExportOmissions = slices.Concat(accountExportOmissionRows, buildJobOmissions())
 
 func buildJobOmissions() []omittedExportField {
-	omissions := make([]omittedExportField, 0, len(buildJobColumns)+len(buildArchiveColumns))
+	omissions := []omittedExportField{
+		{"plugin_submissions", "account_id", "the submission is already included under this account"},
+		{"build_archives", "job_id", "the archive is already included under its build"},
+		{"build_jobs", "source_url", "the same address as the submission's own copy"},
+		{"build_jobs", "tag", "the same tag as the submission's own copy"},
+		{"build_jobs", "folder", "the same folder as the submission's own copy"},
+		{"build_jobs", "files", "the log, snapshot and archives are files in the jobs folder: the export names their sizes, not their bytes"},
+	}
 
-	for _, column := range buildJobColumns {
+	for _, column := range buildJobOmitted {
 		omissions = append(omissions, omittedExportField{
 			Table:  "build_jobs",
 			Field:  column,
-			Reason: "a build job holds no account; the submission that refers to it is exported with its own account",
-		})
-	}
-
-	for _, column := range buildArchiveColumns {
-		omissions = append(omissions, omittedExportField{
-			Table:  "build_archives",
-			Field:  column,
-			Reason: "an archive of a build job holds no account; the submission that refers to the job is exported with its own account",
+			Reason: "the queue's own state (lease, difference to a previous build), not account data",
 		})
 	}
 
@@ -661,6 +752,7 @@ func (m *Management) ExportAccount(ctx context.Context, target string) (int64, [
 		ResetLinks:          []exportedResetLink{},
 		RequestLimits:       []exportedRequestLimit{},
 		PluginRegistrations: []exportedPluginRegistration{},
+		PluginSubmissions:   []exportedPluginSubmission{},
 		Omitted:             accountExportOmissions(),
 	}
 
@@ -677,6 +769,10 @@ func (m *Management) ExportAccount(ctx context.Context, target string) (int64, [
 	}
 
 	if err = m.appendExportPluginRegistrations(ctx, account.id, &export); err != nil {
+		return account.id, nil, err
+	}
+
+	if err = m.appendExportSubmissions(ctx, account.id, &export); err != nil {
 		return account.id, nil, err
 	}
 
@@ -862,6 +958,95 @@ func (m *Management) appendExportPluginRegistrations(ctx context.Context, accoun
 
 	if err = rows.Err(); err != nil {
 		return fmt.Errorf("read plugin registrations for export: %w", err)
+	}
+
+	return nil
+}
+
+func (m *Management) appendExportSubmissions(ctx context.Context, accountID int64, export *accountExport) error {
+	rows, err := m.db.DB().QueryContext(
+		ctx,
+		`SELECT s.id, s.registration_id, s.plugin_name, s.source_url, s.folder, s.license, s.tag, s.lang, s.job_id,
+			s.created_at, COALESCE(s.outcome, ''), s.closed_at,
+			j.id, j.state, j.created_at, j.attempts, j.finished_at, j.stage, j.commit_sha,
+			j.error_code, j.log_size, j.log_truncated, j.snapshot_size, j.snapshot_sha256, j.plugin_name, j.plugin_version
+		FROM plugin_submissions s JOIN build_jobs j ON j.id = s.job_id WHERE s.account_id = ? ORDER BY s.id`,
+		accountID,
+	)
+	if err != nil {
+		return fmt.Errorf("read plugin submissions for export: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var (
+			sub                  exportedPluginSubmission
+			registration, closed sql.NullInt64
+			finished             sql.NullInt64
+			logTruncated         int
+		)
+
+		b := &sub.Build
+
+		if err = rows.Scan(&sub.ID, &registration, &sub.PluginName, &sub.SourceURL, &sub.Folder, &sub.License, &sub.Tag,
+			&sub.Language, &sub.JobID, &sub.CreatedAt, &sub.Outcome, &closed, &b.ID, &b.State,
+			&b.CreatedAt, &b.Attempts, &finished, &b.Stage, &b.Commit, &b.ErrorCode, &b.LogSize, &logTruncated,
+			&b.SnapshotSize, &b.SnapshotSHA256, &b.PluginName, &b.PluginVersion); err != nil {
+			return fmt.Errorf("read plugin submissions for export: %w", err)
+		}
+
+		if registration.Valid {
+			sub.RegistrationID = &registration.Int64
+		}
+
+		if closed.Valid {
+			sub.ClosedAt = &closed.Int64
+		}
+
+		if finished.Valid {
+			b.FinishedAt = &finished.Int64
+		}
+
+		b.LogTruncated = logTruncated == 1
+		b.Archives = []exportedBuildArchive{}
+		export.PluginSubmissions = append(export.PluginSubmissions, sub)
+	}
+
+	if err = rows.Err(); err != nil {
+		return fmt.Errorf("read plugin submissions for export: %w", err)
+	}
+
+	_ = rows.Close()
+
+	for i := range export.PluginSubmissions {
+		build := &export.PluginSubmissions[i].Build
+
+		archives, queryErr := m.db.DB().QueryContext(ctx, "SELECT target, size, sha256 FROM build_archives WHERE job_id = ? ORDER BY target", build.ID)
+
+		if queryErr != nil {
+			return fmt.Errorf("read build archives for export: %w", queryErr)
+		}
+
+		for archives.Next() {
+			var archive exportedBuildArchive
+
+			if err = archives.Scan(&archive.Target, &archive.Size, &archive.SHA256); err != nil {
+				_ = archives.Close()
+
+				return fmt.Errorf("read build archives for export: %w", err)
+			}
+
+			build.Archives = append(build.Archives, archive)
+		}
+
+		if err = archives.Err(); err != nil {
+			_ = archives.Close()
+
+			return fmt.Errorf("read build archives for export: %w", err)
+		}
+
+		_ = archives.Close()
 	}
 
 	return nil

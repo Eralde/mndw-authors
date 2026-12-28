@@ -31,6 +31,9 @@ const (
 	shutdownTimeout = 20 * time.Second
 	// maxBodyBytes caps a request body: forms are small and this service takes no uploads.
 	maxBodyBytes int64 = 1 << 20
+	// settleEvery is how often the service looks for builds that ended without anyone asking (a build server that
+	// vanished, a job that ended while the service was down): it closes their submissions and sends the letters.
+	settleEvery = 15 * time.Second
 )
 
 func main() {
@@ -161,7 +164,18 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 
 	accountService.Register(site)
 
-	pluginService, err := plugins.New(pluginOptions(settings, db, logger))
+	jobService, err := newJobs(settings, db, dataDir, logger)
+	if err != nil {
+		return err
+	}
+
+	pluginSettings := pluginOptions(settings, db, logger)
+
+	pluginSettings.Jobs = jobService
+	pluginSettings.Catalog = catalog
+	pluginSettings.Letters = accountService.SendLetter
+
+	pluginService, err := plugins.New(pluginSettings)
 	if err != nil {
 		return err
 	}
@@ -170,7 +184,7 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 
 	jobsCtx, stopJobs := context.WithCancel(ctx)
 
-	jobsStopped, err := serveJobs(jobsCtx, settings, db, dataDir, logger)
+	jobsStopped, err := serveJobs(jobsCtx, settings, jobService, dataDir, logger)
 	if err != nil {
 		stopJobs()
 
@@ -189,6 +203,23 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 		return fmt.Errorf("listen: %w", err)
 	}
 
+	settleCtx, stopSettle := context.WithCancel(ctx)
+
+	settled := make(chan struct{})
+
+	go func() {
+		defer close(settled)
+
+		pluginService.RunSettle(settleCtx, settleEvery)
+	}()
+
+	// The settling stops before the letters are waited for and before the database closes, whichever way this ends.
+	defer func() {
+		stopSettle()
+
+		<-settled
+	}()
+
 	logger.Info("listening", "addr", ln.Addr().String(), "base_url", settings.BaseURL)
 
 	if ready != nil {
@@ -199,6 +230,11 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 		Logger:          logger,
 		ShutdownTimeout: shutdownTimeout,
 	})
+
+	// No letter is started after this point.
+	stopSettle()
+
+	<-settled
 
 	// Letters that go out after an answer (password resets, notices) finish before the database closes; ctx has ended
 	// by now, so they get a time of their own.
@@ -265,5 +301,8 @@ func pluginOptions(settings config.Settings, db *store.Store, logger *slog.Logge
 		Clock:               clock.System{},
 		Logger:              logger,
 		ReservedPluginNames: settings.ReservedPluginNames,
+		BuildsEnabled:       settings.BuilderToken.IsSet(),
+		SubmissionsPerDay:   settings.SubmissionsPerDay,
+		BaseURL:             settings.BaseURL,
 	}
 }

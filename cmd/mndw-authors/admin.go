@@ -89,6 +89,7 @@ func runOperatorCommand(ctx context.Context, settings config.Settings, args []st
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 		TOTPKey: key,
 		Dev:     settings.Dev,
+		JobsDir: filepath.Join(settings.DataDir, jobsFolder),
 	})
 	if err != nil {
 		return commandFailure(stderr, command, 0, err.Error())

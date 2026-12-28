@@ -8,8 +8,9 @@ signs with mndw's own command.
 
 **State: in development.** The service has settings, the SQLite store with its migrations, the web layer (security
 headers, request log, error pages, CSRF checks, `/healthz`), the development mail outbox, the English and Russian text
-catalog, letters through a mail provider, accounts, and plugin registration pages. Version submissions and builds do
-not exist yet, and there is nothing to install or deploy; the rest of this page describes the service's current limits.
+catalog, letters through a mail provider, accounts, plugin registration pages, the build queue with its builder, and
+the submission of a tag for a build. The check of the built archives, the review and the publishing do not exist
+yet, and there is nothing to install or deploy; the rest of this page describes the service's current limits.
 
 To try it, run `go run ./cmd/mndw-authors --dev` and open <http://127.0.0.1:8080/>. Development mode uses a temporary
 database, opens sign-up and writes letters to files (the link of the sign-up letter is in the `.eml` file; the log names the
@@ -105,7 +106,7 @@ creation and update times and the approval time. A name without an approved vers
 registration; the plugin page shows the exact end. The hold ends by the clock: reading and changing ignore a row
 whose 30 days have passed, and only a new registration removes such rows from the file, so no cleanup job decides when
 a name becomes free and a page read never deletes anything. Authors can change the address, folder and license at
-any time, and give a name back at once while it has no approved version; a name with an approved version stays held.
+any time, and give a name back at once while it has no approved version and no open submission; a name with an approved version stays held.
 A blocked account keeps its rows and the hold keeps running. Deleting an account removes its unapproved rows and
 keeps its approved ones, so a published name cannot be taken by someone else. `account export` lists the rows that
 remain.
@@ -213,7 +214,9 @@ mndw-authors "$@" account unblock "$ACCOUNT_ID" 2>> "$COMMAND_LOG"
 Deletion asks the operator to type the address again. `--yes` skips that prompt. The database row, author id, display
 name and creation time stay so published plugin records can still name the author. The address, password hash,
 sessions, reset and sign-up links, account counters, unapproved plugin registrations and authenticator data are
-removed. Approved plugin registrations remain to keep their names reserved. Backups and earlier service logs are not
+removed, and so are the account's submissions with their build jobs: rows, logs, snapshots and archives, also those of a
+build that is running (the builder stops at its next call). Approved plugin registrations remain to keep their names
+reserved. Backups and earlier service logs are not
 changed. Mail sent before deletion may remain in the provider's records under its retention policy.
 
 ```sh
@@ -467,6 +470,39 @@ The build image is made by `image/build.sh` (see `image/README.md`). The install
 hostile-build tests (a build that reaches for the network, fills memory, `/work`, the process table, the log, leaves a
 process behind, ignores signals, hands back links, ten thousand files, an oversize archive, or is no CLI at all) are
 `TestBuildImageHostileBuilds` under the same tags; each leaves no container behind and is followed by an honest job.
+
+## Submitting a version
+
+The owner of a held name enters a git tag on the plugin's page and the service queues a build of it. The page of the
+submission says where the build is (queued, fetching, building), what came out (commit, log, and for a good build the
+archives) and, for a failure, why and what to do. Nothing follows a good build yet: the check of the archives and the
+review come later, and the page says so.
+
+- **One open submission per plugin**, decided by the database, so two requests at once cannot both pass. A submission
+  is open until its build fails or the author cancels it; a good build stays open until a later step closes it or the
+  author cancels it. The address, folder and license registered at that moment are copied into it.
+- **The tag** is checked with the queue's own rules, and a refused tag says which rule it broke. After a failure that
+  was not the commit's (build server, network, a tag that was not there yet) the same tag may be submitted again; after
+  one that only a change in the repository cures (the build, a missing lock file, a size limit) a new tag is needed,
+  unless the author has corrected the address or folder since. `internal/plugins/submit.go` has the table, one row
+  per failure code.
+- **Limits.** `submissions_per_day` (config file, 1 to 1000, default 10) per account in 24 hours, and the queue's own
+  100 waiting jobs. A submission refused because the queue is full is not counted.
+- **Cancel** works on a queued, running or built submission. The job's lease is taken at once; the builder learns of it
+  at its next call (within 30 seconds) and removes its container. A new tag can be submitted at once.
+- **The name.** An open submission holds its name past the 30 days and the name cannot be given back until it closes.
+  When it closes the 30 days still count from the registration.
+- **The end of a build** reaches the submission when its page is read, when the plugin is submitted again, and in a
+  check every 15 seconds and at start. The closing is one statement of the database, so a submission ends once and
+  sends one letter.
+- **Letters.** One on every submission (a notice, for a taken-over account: it says to choose a new password first),
+  one when a build fails. They hold texts of the service and values it checked, never a line of the log.
+- **The page** is plain HTML without script. While a build runs it reloads itself every 30 seconds and shows no log; an
+  ended build's page does not reload and shows the log as text, cleaned of control and direction characters. Only the
+  account that holds the name sees a submission: another account's and a missing one give the same 404.
+- **Without a builder** (no `BUILDER_TOKEN`) nothing is queued and the plugin page says so.
+
+The first build has no earlier approved snapshot, so no difference is made; the review step will pass one.
 
 ## What it is not
 

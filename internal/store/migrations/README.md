@@ -19,3 +19,8 @@ patch, log) are outside the database, in a folder named by the job's number.
 `0007_build_archives.sql` adds the plugin name and version the builder read from the snapshot's manifest to each job,
 and one row per archive of a finished build (target, size, SHA-256). The archives are files in the job's folder; the
 service never opens one.
+
+`0008_plugin_submissions.sql` is one row per submitted version: who asked, the registration (cleared when the name is
+given back), the address, folder, license and tag as they were at that moment, the letter language, the build job, and
+the submission's own end (`outcome` and `closed_at`, empty while it is open). A unique index lets a plugin have one open
+submission. Build jobs an operator queued by hand stay as they are and belong to nobody.

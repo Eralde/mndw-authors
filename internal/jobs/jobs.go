@@ -309,6 +309,22 @@ func (s *Service) expire(ctx context.Context) error {
 
 // Enqueue puts a job in the queue and returns its number.
 func (s *Service) Enqueue(ctx context.Context, req Request) (int64, error) {
+	var id int64
+
+	err := s.inTx(ctx, "enqueue", func(tx *sql.Tx) error {
+		var err error
+
+		id, err = s.EnqueueIn(ctx, tx, req)
+
+		return err
+	})
+
+	return id, err
+}
+
+// EnqueueIn puts a job in the queue inside a transaction of the caller, so that a job and the row that owns it are
+// made together or not at all. It checks the request as Enqueue does. A full queue is ErrQueueFull and writes nothing.
+func (s *Service) EnqueueIn(ctx context.Context, tx *sql.Tx, req Request) (int64, error) {
 	if _, err := ParseSource(req.SourceURL, s.allowLocal); err != nil {
 		return 0, err
 	}
@@ -321,53 +337,54 @@ func (s *Service) Enqueue(ctx context.Context, req Request) (int64, error) {
 		return 0, err
 	}
 
-	var id int64
+	var queued int
 
-	err := s.inTx(ctx, "enqueue", func(tx *sql.Tx) error {
-		var queued int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM build_jobs WHERE state = 'queued'").Scan(&queued); err != nil {
+		return 0, fmt.Errorf("jobs: count the queue: %w", err)
+	}
 
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM build_jobs WHERE state = 'queued'").Scan(&queued); err != nil {
-			return fmt.Errorf("jobs: count the queue: %w", err)
-		}
+	if queued >= s.maxQueued {
+		return 0, ErrQueueFull
+	}
 
-		if queued >= s.maxQueued {
-			return ErrQueueFull
-		}
+	var previous any
 
-		var previous any
+	if req.PreviousJobID != 0 {
+		var has int
 
-		if req.PreviousJobID != 0 {
-			var has int
-
-			err := tx.QueryRowContext(ctx,
-				"SELECT COUNT(*) FROM build_jobs WHERE id = ? AND state = 'succeeded' AND snapshot_sha256 != ''",
-				req.PreviousJobID).Scan(&has)
-			if err != nil {
-				return fmt.Errorf("jobs: look up the previous job: %w", err)
-			}
-
-			if has == 0 {
-				return ErrNoPrevious
-			}
-
-			previous = req.PreviousJobID
-		}
-
-		res, err := tx.ExecContext(ctx, `INSERT INTO build_jobs (state, source_url, tag, folder, previous_job_id, created_at)
-			VALUES ('queued', ?, ?, ?, ?, ?)`, req.SourceURL, req.Tag, req.Folder, previous, s.now())
+		err := tx.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM build_jobs WHERE id = ? AND state = 'succeeded' AND snapshot_sha256 != ''",
+			req.PreviousJobID).Scan(&has)
 		if err != nil {
-			return fmt.Errorf("jobs: add a job: %w", err)
+			return 0, fmt.Errorf("jobs: look up the previous job: %w", err)
 		}
 
-		id, err = res.LastInsertId()
-		if err != nil {
-			return fmt.Errorf("jobs: read the job number: %w", err)
+		if has == 0 {
+			return 0, ErrNoPrevious
 		}
 
-		return nil
-	})
+		previous = req.PreviousJobID
+	}
 
-	return id, err
+	res, err := tx.ExecContext(ctx, `INSERT INTO build_jobs (state, source_url, tag, folder, previous_job_id, created_at)
+		VALUES ('queued', ?, ?, ?, ?, ?)`, req.SourceURL, req.Tag, req.Folder, previous, s.now())
+	if err != nil {
+		return 0, fmt.Errorf("jobs: add a job: %w", err)
+	}
+
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("jobs: read the job number: %w", err)
+	}
+
+	return id, nil
+}
+
+// Expire applies the clock to the running jobs now: a lease that ran out puts its job back, or fails it for good the
+// second time. The queue does it before every call that reads or changes a job; whoever has to see a failure that
+// nobody asked about (the letter of a lost build) calls it.
+func (s *Service) Expire(ctx context.Context) error {
+	return s.expire(ctx)
 }
 
 // Get returns a job as it is now: a lease that ran out is applied first.

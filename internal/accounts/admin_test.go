@@ -815,6 +815,9 @@ func accountExportSchemaIssues(t *testing.T, env *webtest.Env) []string {
 		"reset_links":          exportedResetLink{},
 		"request_limits":       exportedRequestLimit{},
 		"plugin_registrations": exportedPluginRegistration{},
+		"plugin_submissions":   exportedPluginSubmission{},
+		"build_jobs":           exportedBuild{},
+		"build_archives":       exportedBuildArchive{},
 	} {
 		known[table] = structDBFields(value)
 	}

@@ -9,7 +9,7 @@
 //  4. flags, which override the config file for the settings that have one.
 //
 // Config file keys: listen, base_url, data_dir, outbox_dir, mail_from, mail_project_id, signup_open,
-// reserved_plugin_names, jobs_socket, jobs_socket_group. Secrets file keys: MAIL_API_KEY, ADMIN_TOTP_KEY and
+// reserved_plugin_names, jobs_socket, jobs_socket_group, submissions_per_day. Secrets file keys: MAIL_API_KEY, ADMIN_TOTP_KEY and
 // BUILDER_TOKEN.
 // Flags: see Usage. The shutdown time and the request body cap are constants of the program, not settings.
 //
@@ -59,6 +59,9 @@ const (
 	maxSocketPath = 100
 )
 
+// maxSubmissionsPerDay keeps a typing mistake from turning the limit off.
+const maxSubmissionsPerDay = 1000
+
 var defaultReservedPluginNames = []string{"admin", "api", "mndw", "plugins", "system"}
 
 // Settings is everything the service needs to start.
@@ -93,6 +96,8 @@ type Settings struct {
 	// ReservedPluginNames are names authors cannot register, including look-alike spellings: the built-in defaults
 	// followed by the names of the config file.
 	ReservedPluginNames []string
+	// SubmissionsPerDay is how many versions one account may submit in 24 hours; zero means the service's default.
+	SubmissionsPerDay int
 }
 
 // fileSettings is the config file. A pointer tells "not in the file" from a zero value.
@@ -107,6 +112,7 @@ type fileSettings struct {
 	ReservedPluginNames *[]string `json:"reserved_plugin_names"`
 	JobsSocket          *string   `json:"jobs_socket"`
 	JobsSocketGroup     *string   `json:"jobs_socket_group"`
+	SubmissionsPerDay   *int      `json:"submissions_per_day"`
 }
 
 // newFlagSet builds the flag set for both Load and Usage.
@@ -233,6 +239,14 @@ func applyConfigFile(s *Settings, path string) (bool, error) {
 	setString(&s.MailProjectID, f.MailProjectID)
 	setString(&s.JobsSocket, f.JobsSocket)
 	setString(&s.JobsSocketGroup, f.JobsSocketGroup)
+
+	if f.SubmissionsPerDay != nil {
+		if *f.SubmissionsPerDay < 1 || *f.SubmissionsPerDay > maxSubmissionsPerDay {
+			return false, fmt.Errorf("config file %s: submissions_per_day: must be between 1 and %d (leave it out for the default)", path, maxSubmissionsPerDay)
+		}
+
+		s.SubmissionsPerDay = *f.SubmissionsPerDay
+	}
 
 	if f.ReservedPluginNames != nil {
 		// Added to the defaults: a list of one private name must not unprotect "mndw" and "admin".

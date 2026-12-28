@@ -1,0 +1,43 @@
+{{define "head"}}{{if .Data.RefreshSeconds}}<meta http-equiv="refresh" content="{{.Data.RefreshSeconds}}">{{end}}{{end}}
+{{define "content"}}<h1>{{.Title}}</h1>
+{{with .Data.Submission}}
+<p class="notice"><strong>{{$.T (printf "submission.state.%s" .State)}}.</strong> {{$.T (printf "submission.what.%s" .State)}}</p>
+{{if .Code}}
+<h2>{{$.T "submission.reason"}}</h2>
+<p>{{$.T (printf "submission.code.%s" .Code)}}</p>
+{{end}}
+{{if .Stopping}}<p class="notice">{{$.T "submission.stopping"}}</p>{{end}}
+<dl>
+<dt>{{$.T "submission.plugin"}}</dt><dd>{{.PluginName}}</dd>
+<dt>{{$.T "submission.tag"}}</dt><dd>{{.Tag}}</dd>
+<dt>{{$.T "submission.commit"}}</dt><dd>{{if .Commit}}<code>{{.Commit}}</code>{{if .CommitLink}} <a href="{{.CommitLink}}" rel="noopener noreferrer nofollow">{{$.T "submission.open_commit"}}</a>{{end}}{{else}}{{$.T "submission.commit_unknown"}}{{end}}</dd>
+<dt>{{$.T "plugins.source"}}</dt><dd>{{.SourceURL}}{{if .SourceLink}} <a href="{{.SourceLink}}" rel="noopener noreferrer nofollow">{{$.T "plugins.open_source"}}</a>{{end}}</dd>
+<dt>{{$.T "plugins.folder"}}</dt><dd>{{if .Folder}}{{.Folder}}{{else}}{{$.T "plugins.root_folder"}}{{end}}</dd>
+<dt>{{$.T "plugins.license"}}</dt><dd>{{.License}}</dd>
+<dt>{{$.T "submission.submitted"}}</dt><dd>{{.CreatedLabel}}</dd>
+{{if .FinishedLabel}}<dt>{{$.T "submission.finished"}}</dt><dd>{{.FinishedLabel}}</dd>{{end}}
+</dl>
+<p class="field-help">{{$.T "submission.registered_note"}}</p>
+{{if .Archives}}
+<h2>{{$.T "submission.archives"}}</h2>
+<ul>
+{{range .Archives}}<li>{{if .Target}}{{.Target}}{{else}}{{$.T "submission.archive_single"}}{{end}} — {{if .Big}}{{$.T "submission.size_mib" .Size}}{{else}}{{$.T "submission.size_kib" .Size}}{{end}}</li>
+{{end}}</ul>
+{{end}}
+{{if .State.Live}}
+<p class="field-help">{{$.T "submission.log_later"}} {{$.T "submission.refresh_note" $.Data.RefreshSeconds}}</p>
+{{else}}
+<h2>{{$.T "submission.log"}}</h2>
+{{if .LogCut}}<p class="notice">{{$.T "submission.log_cut"}}</p>{{end}}
+{{if .Log}}<pre class="log" dir="ltr" tabindex="0">{{.Log}}</pre>{{else}}<p>{{$.T "submission.log_empty"}}</p>{{end}}
+{{end}}
+{{if .State.Open}}
+<form method="post" action="/plugins/{{.PluginID}}/submissions/{{.ID}}/cancel">
+<input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+<p class="field-help">{{$.T "submission.cancel_note"}}</p>
+<button type="submit">{{$.T "submission.cancel"}}</button>
+</form>
+{{end}}
+<p><a href="/plugins/{{.PluginID}}">{{$.T "submission.back"}}</a></p>
+{{end}}
+{{end}}

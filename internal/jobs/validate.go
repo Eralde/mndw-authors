@@ -4,7 +4,6 @@ import (
 	"errors"
 	"net/url"
 	"path"
-	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -22,17 +21,60 @@ var (
 	ErrFolderInvalid = errors.New("plugin folder is not allowed for a build")
 )
 
-// tagPattern is the whole alphabet of a tag: no glob characters, no space, no characters git reserves in a name
-// (`~ ^ : ? * [ \`), no `@{`. Anything outside it is refused before git sees it.
-var tagPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+/-]*$`)
+// TagProblem says why a tag was refused, in the words a page needs.
+type TagProblem string
+
+const (
+	TagEmpty      TagProblem = "empty"
+	TagTooLong    TagProblem = "too-long"
+	TagStart      TagProblem = "start"
+	TagCharacters TagProblem = "characters"
+	TagShape      TagProblem = "shape"
+)
+
+// TagError is the error of ValidateTag: it is ErrTagInvalid and it carries the first reason found.
+type TagError struct {
+	Problem TagProblem
+}
+
+func (e *TagError) Error() string {
+	return ErrTagInvalid.Error() + ": " + string(e.Problem)
+}
+
+// Is makes every TagError an ErrTagInvalid.
+func (e *TagError) Is(target error) bool {
+	return target == ErrTagInvalid
+}
+
+func isAlphanumeric(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
 
 // ValidateTag checks a tag name. It is stricter than git's own rule, so an author's text can neither be read as an
-// option (no leading dash) nor as a pattern for `ls-remote` (no glob characters).
+// option (no leading dash) nor as a pattern for `ls-remote` (no glob characters). The error is a *TagError that says
+// which rule the tag broke first.
 func ValidateTag(tag string) error {
-	if len(tag) > maxTagLength || !tagPattern.MatchString(tag) || strings.Contains(tag, "..") ||
-		strings.Contains(tag, "//") || strings.HasSuffix(tag, "/") || strings.HasSuffix(tag, ".") ||
-		strings.HasSuffix(tag, ".lock") || strings.Contains(tag, "/.") || strings.Contains(tag, "./") {
-		return ErrTagInvalid
+	switch {
+	case tag == "":
+		return &TagError{TagEmpty}
+	case len(tag) > maxTagLength:
+		return &TagError{TagTooLong}
+	case !isAlphanumeric(tag[0]):
+		return &TagError{TagStart}
+	}
+
+	// The whole alphabet of a tag: no glob characters, no space, no characters git reserves in a name
+	// (`~ ^ : ? * [ \`), no `@{`.
+	for i := 1; i < len(tag); i++ {
+		if !isAlphanumeric(tag[i]) && !strings.ContainsRune("._+/-", rune(tag[i])) {
+			return &TagError{TagCharacters}
+		}
+	}
+
+	if strings.Contains(tag, "..") || strings.Contains(tag, "//") || strings.HasSuffix(tag, "/") ||
+		strings.HasSuffix(tag, ".") || strings.HasSuffix(tag, ".lock") || strings.Contains(tag, "/.") ||
+		strings.Contains(tag, "./") {
+		return &TagError{TagShape}
 	}
 
 	return nil
