@@ -12,7 +12,7 @@
 #   32  a Go module has requirements and no go.sum
 #   41  pnpm could not install the locked dependencies
 #   42  go could not download the modules
-#   43  the sources ask for a tool version that is not installed
+#   43  a go.mod asks for a newer Go than the image has (its go line; a toolchain line is not an error)
 #   44  the sources could not be unpacked
 set -eu
 
@@ -66,7 +66,9 @@ while IFS= read -r gomod; do
 	(
 		cd "$moddir"
 
-		if go mod edit -json | grep -q '"Require"'; then
+		# The text form is the canonical one: a line that starts with "require". The JSON form is not a safe thing to
+		# read here: Go 1.26 writes "Require": null for a module with no requirements and Go 1.27 leaves the key out.
+		if go mod edit -print | grep -q '^require[ (]'; then
 			[ -f go.sum ] || exit 32
 		fi
 

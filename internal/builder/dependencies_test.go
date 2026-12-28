@@ -2,6 +2,7 @@ package builder
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -25,7 +26,51 @@ func fakePnpm(t *testing.T, exit int) string {
 	return dir
 }
 
+// fakeGo126 stands for the go command of the build image in the one thing that differs between Go versions and that
+// the stage once read: `go mod edit -json` of Go 1.26 writes "Require": null for a module with no requirements, where
+// Go 1.27 leaves the key out. It answers that command in the 1.26 form and passes everything else to the Go that runs
+// the tests, so a stage that looks for the word "Require" in the JSON sees it in both rows below, whichever Go this is.
+func fakeGo126(t *testing.T, dir string) {
+	t.Helper()
+
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := `#!/bin/sh
+if [ "$1 $2 $3" = "mod edit -json" ]; then
+	if grep -q '^require' go.mod; then
+		printf '{\n\t"Module": {\n\t\t"Path": "example.org/x"\n\t},\n\t"Go": "1.22",\n\t"Require": [\n\t\t{\n\t\t\t"Path": "example.org/dep",\n\t\t\t"Version": "v1.0.0"\n\t\t}\n\t],\n\t"Exclude": null\n}\n'
+	else
+		printf '{\n\t"Module": {\n\t\t"Path": "example.org/x"\n\t},\n\t"Go": "1.22",\n\t"Require": null,\n\t"Exclude": null\n}\n'
+	fi
+
+	exit 0
+fi
+
+exec ` + realGo + ` "$@"
+`
+
+	if err = os.WriteFile(filepath.Join(dir, "go"), []byte(script), 0o755); err != nil { //nolint:gosec // a test program
+		t.Fatal(err)
+	}
+}
+
 func dependenciesJob(t *testing.T, files map[string]string, folder string, pnpmExit int) (jobs.Code, map[string]string) {
+	t.Helper()
+
+	return dependenciesJobWith(t, files, folder, pnpmExit, nil)
+}
+
+// dependenciesJobWith is dependenciesJob with a step that may add programs to the folder of the fake pnpm.
+func dependenciesJobWith(
+	t *testing.T,
+	files map[string]string,
+	folder string,
+	pnpmExit int,
+	prepare func(dir string),
+) (jobs.Code, map[string]string) {
 	t.Helper()
 
 	repo := newRepo(t)
@@ -40,6 +85,10 @@ func dependenciesJob(t *testing.T, files map[string]string, folder string, pnpmE
 	h, b := newHost(t)
 
 	h.path = fakePnpm(t, pnpmExit)
+
+	if prepare != nil {
+		prepare(h.path)
+	}
 
 	code, out := failureCode(t, b, jobOf(repo, "v1", folder), &fakeReporter{})
 
@@ -79,9 +128,43 @@ func TestDependenciesStageRefusals(t *testing.T) {
 			files: map[string]string{"p/go.mod": goodMod},
 			want:  jobs.CodeNone,
 		},
+		"go requirements in a block without go.sum": {
+			files: map[string]string{"p/go.mod": goodMod + "\nrequire (\n\texample.org/dep v1.0.0 // indirect\n)\n"},
+			want:  jobs.CodeGoSumMissing,
+		},
+		"a comment that says require is no requirement": {
+			files: map[string]string{"p/go.mod": goodMod + "\n// require example.org/dep v1.0.0\n"},
+			want:  jobs.CodeNone,
+		},
+		"a toolchain line is no error, the installed Go is used": {
+			files: map[string]string{"p/go.mod": goodMod + "\ntoolchain go1.99.0\n"},
+			want:  jobs.CodeNone,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			code, _ := dependenciesJob(t, tc.files, "p", tc.exit)
+
+			if code != tc.want {
+				t.Fatalf("code = %q, want %q", code, tc.want)
+			}
+		})
+	}
+}
+
+// The stage must not read the JSON of `go mod edit` for the word "Require": Go 1.26, the Go of the build image, writes
+// "Require": null for a module with no requirements, which a test that runs a newer Go on the host never sees.
+func TestDependenciesStageDoesNotReadTheGoJSON(t *testing.T) {
+	const goodMod = "module example.org/x\n\ngo 1.22\n"
+
+	for name, tc := range map[string]struct {
+		mod  string
+		want jobs.Code
+	}{
+		"go 1.26 writes Require null for a module with no requirements": {mod: goodMod, want: jobs.CodeNone},
+		"go 1.26 writes the requirements":                               {mod: goodMod + "\nrequire example.org/dep v1.0.0\n", want: jobs.CodeGoSumMissing},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, _ := dependenciesJobWith(t, map[string]string{"p/go.mod": tc.mod}, "p", 0, func(dir string) { fakeGo126(t, dir) })
 
 			if code != tc.want {
 				t.Fatalf("code = %q, want %q", code, tc.want)

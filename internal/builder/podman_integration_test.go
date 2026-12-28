@@ -161,8 +161,11 @@ func (w withoutDependencies) Run(ctx context.Context, spec Spec) (int, error) {
 	return w.Runner.Run(ctx, spec)
 }
 
-func TestPodmanFetchesALocalRepository(t *testing.T) {
-	image := podmanImage(t)
+// podmanBuilder makes a repository and a builder that runs its stages in real containers of the image (all but the
+// dependencies stage, which needs pnpm and Go: see dependencies_podman_test.go). Both live in folders that the
+// container's user can read, because that user is not this one.
+func podmanBuilder(t *testing.T, image string) (*Builder, *testRepo) {
+	t.Helper()
 
 	base, err := os.MkdirTemp("", "mndw-fetch")
 	if err != nil {
@@ -171,7 +174,6 @@ func TestPodmanFetchesALocalRepository(t *testing.T) {
 
 	t.Cleanup(func() { _ = os.RemoveAll(base) })
 
-	// The container's user is not this user: it must be able to read the repository.
 	if err = os.Chmod(base, 0o755); err != nil { //nolint:gosec // a test folder that a container reads
 		t.Fatal(err)
 	}
@@ -183,12 +185,6 @@ func TestPodmanFetchesALocalRepository(t *testing.T) {
 	}
 
 	git(t, repo.dir, "init", "-q", "-b", "main")
-	repo.write("plugin/manifest.json", "{}\n")
-	repo.write(".gitattributes", "plugin/manifest.json export-ignore\n")
-
-	commit := repo.commit("one")
-
-	git(t, repo.dir, "tag", "-a", "-m", "v1", "v1.0.0")
 
 	b, err := New(Options{
 		WorkDir:    filepath.Join(base, "work"),
@@ -212,6 +208,19 @@ func TestPodmanFetchesALocalRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	return b, repo
+}
+
+func TestPodmanFetchesALocalRepository(t *testing.T) {
+	b, repo := podmanBuilder(t, podmanImage(t))
+
+	repo.write("plugin/manifest.json", "{}\n")
+	repo.write(".gitattributes", "plugin/manifest.json export-ignore\n")
+
+	commit := repo.commit("one")
+
+	git(t, repo.dir, "tag", "-a", "-m", "v1", "v1.0.0")
+
 	rep := &fakeReporter{}
 	code, out := failureCode(t, b, jobOf(repo, "v1.0.0", "plugin"), rep)
 
@@ -232,17 +241,110 @@ func TestPodmanFetchesALocalRepository(t *testing.T) {
 	}
 }
 
+// The exit codes of the resolve and fetch scripts for a tag that is missing, a tag of a tag and a tag of a tree: the
+// scripts read the output of git (ls-remote, cat-file) and the unit tests read it from the git of this computer.
+func TestPodmanRefusesTagsThatAreNoVersion(t *testing.T) {
+	b, repo := podmanBuilder(t, podmanImage(t))
+
+	repo.write("a.txt", "a\n")
+	repo.commit("one")
+
+	git(t, repo.dir, "tag", "-a", "-m", "inner", "inner")
+	git(t, repo.dir, "tag", "-a", "-m", "outer", "outer", "inner")
+	git(t, repo.dir, "tag", "-a", "-m", "tree", "treetag", git(t, repo.dir, "rev-parse", "HEAD^{tree}"))
+
+	for tag, want := range map[string]jobs.Code{
+		"v9":      jobs.CodeTagNotFound,
+		"outer":   jobs.CodeTagNotCommit,
+		"treetag": jobs.CodeTagNotCommit,
+	} {
+		if code, _ := failureCode(t, b, jobOf(repo, tag, ""), &fakeReporter{}); code != want {
+			t.Errorf("tag %s: code = %q, want %q", tag, code, want)
+		}
+	}
+
+	if left := containerLeftovers(t); left != "" {
+		t.Fatalf("containers left: %q", left)
+	}
+}
+
+// The diff stage of the unit tests runs on this computer with its tools; this one runs it in the container, with the
+// tar, git and sed of the image (the options of `tar -T`, `git diff --no-index` and `head -c` are the ones that differ
+// between a busybox image and a Debian one).
+func TestPodmanDiffsTwoSnapshots(t *testing.T) {
+	b, repo := podmanBuilder(t, podmanImage(t))
+
+	repo.write(".gitattributes", "*.js -diff\n")
+	repo.write("a.txt", "one\n")
+	repo.write("a.js", "one\n")
+	repo.write("pnpm-lock.yaml", "lock: 1\n")
+	repo.write("sub/go.mod", "module x\n")
+	repo.commit("one")
+	git(t, repo.dir, "tag", "v1")
+
+	code, old := failureCode(t, b, jobOf(repo, "v1", ""), &fakeReporter{})
+
+	if code != jobs.CodeNone {
+		t.Fatalf("the first snapshot: %q", code)
+	}
+
+	repo.write("a.txt", "two\n")
+	repo.write("a.js", "two\n")
+	repo.write("new.txt", "new\n")
+	repo.write("pnpm-lock.yaml", "lock: 2\n")
+	repo.commit("two")
+	git(t, repo.dir, "tag", "v2")
+
+	code, now := failureCode(t, b, jobOf(repo, "v2", ""), &fakeReporter{})
+
+	if code != jobs.CodeNone {
+		t.Fatalf("the second snapshot: %q", code)
+	}
+
+	diff, code := diffBetween(t, b, old, now, testLimits)
+
+	if code != jobs.CodeNone {
+		t.Fatalf("the diff: %q", code)
+	}
+
+	patch, locks := string(diff.Patch), string(diff.Locks)
+
+	if !strings.Contains(patch, "-one") || !strings.Contains(patch, "+two") || !strings.Contains(patch, "new.txt") ||
+		!strings.Contains(patch, "a.js") || !strings.Contains(patch, "+two\n") {
+		t.Fatalf("patch = %q", patch)
+	}
+
+	if strings.Contains(patch, "lock:") || !strings.Contains(locks, "+lock: 2") || strings.Contains(locks, "a.txt") {
+		t.Fatalf("the lockfiles are not separate: patch %q locks %q", patch, locks)
+	}
+
+	if diff.PatchTruncated || diff.LocksTruncated {
+		t.Fatal("a small difference is marked cut")
+	}
+
+	if left := containerLeftovers(t); left != "" {
+		t.Fatalf("containers left: %q", left)
+	}
+}
+
 func TestPodmanRelayReachesOnlyTheJobsHost(t *testing.T) {
 	image := podmanImage(t)
 
-	// The relay is this program's own relay command, built without cgo so that it runs in any image.
-	exe := filepath.Join(t.TempDir(), "builder")
-	build := exec.Command("go", "build", "-o", exe, "../../cmd/mndw-authors-builder")
+	// The relay is this program's own relay command, and the client behind it is a program of this test; both are built
+	// without cgo so that they run in any image. The client is not nc or a shell: the build image has neither nc nor
+	// anything else that speaks TCP, and must not get one for a test.
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "builder")
+	connectExe := filepath.Join(dir, "connect")
 
-	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	for target, source := range map[string]string{exe: "../../cmd/mndw-authors-builder", connectExe: "./testdata/connect"} {
+		build := exec.Command("go", "build", "-o", target, source)
 
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build the relay: %v\n%s", err, out)
+		build.Env = append(os.Environ(), "CGO_ENABLED=0")
+
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build %s: %v\n%s", source, err, out)
+		}
 	}
 
 	// A server of this test stands behind the one allowed name: the proxy dials it, whatever the name resolves to.
@@ -297,11 +399,14 @@ func TestPodmanRelayReachesOnlyTheJobsHost(t *testing.T) {
 	defer stop()
 
 	connect := func(host string) string {
-		script := "(printf 'CONNECT " + host + ":443 HTTP/1.1\\r\\nHost: " + host + ":443\\r\\n\\r\\n'; sleep 1; printf ping; sleep 1) | nc 127.0.0.1 3128"
 		spec := podmanSpec(image, "mndw-build-test-relay-"+strings.ReplaceAll(host, ".", "-"),
-			"/mndw/builder", "relay", "--listen", "127.0.0.1:3128", "--socket", "/mndw/egress.sock", "--", "sh", "-c", script)
+			"/mndw/builder", "relay", "--listen", "127.0.0.1:3128", "--socket", "/mndw/egress.sock", "--", "/mndw/connect", host)
 
-		spec.Mounts = []Mount{{Source: exe, Target: "/mndw/builder"}, {Source: socket, Target: "/mndw/egress.sock"}}
+		spec.Mounts = []Mount{
+			{Source: exe, Target: "/mndw/builder"},
+			{Source: connectExe, Target: "/mndw/connect"},
+			{Source: socket, Target: "/mndw/egress.sock"},
+		}
 
 		code, out, runErr := runPodman(t, spec)
 

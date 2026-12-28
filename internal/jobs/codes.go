@@ -39,8 +39,8 @@ const (
 	CodeDependenciesFailed Code = "dependencies-failed"
 	// CodeDependenciesTooLarge: the dependencies are larger than the cap.
 	CodeDependenciesTooLarge Code = "dependencies-too-large"
-	// CodeToolchainNotAllowed: the sources ask for a tool version that is not installed (a newer Go, another package
-	// manager); the build never downloads one.
+	// CodeToolchainNotAllowed: a go.mod asks for a newer Go than the build image has (its go line); the build never
+	// downloads one. A toolchain line is not an error: the installed Go is used.
 	CodeToolchainNotAllowed Code = "toolchain-not-allowed"
 	// CodeTimeLimit: a stage took longer than its time limit.
 	CodeTimeLimit Code = "time-limit"

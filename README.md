@@ -402,7 +402,9 @@ rootless podman container made from one image that is never pulled:
    proxy, not by a setting: in pnpm 10.34.10 a `registries.default` in the project's `pnpm-workspace.yaml` beats even
    `--registry`. For Go the environment holds (`GOENV=off`, `GOWORK=off`, `GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly`,
    fixed module proxy and checksum database). No `pnpm-lock.yaml` is `lockfile-missing`; Go requirements without `go.sum` is
-   `go-sum-missing`. This stage needs the build image (pnpm and Go); the stages before it need only Git and a few
+   `go-sum-missing` (a module with no requirements needs none). A `go` line in a `go.mod` that is newer than the Go of the
+   image is `toolchain-not-allowed`; a `toolchain` line is not an error, because `GOTOOLCHAIN=local` makes Go use the
+   installed one. This stage needs the build image (pnpm and Go); the stages before it need only Git and a few
    standard tools.
 4. **diff** compares the earlier snapshot with the new one with `git diff --no-index` outside any repository, with no
    attributes, no external program and no text conversion. Lockfiles (`pnpm-lock.yaml`, `go.mod`, `go.sum`) go into a

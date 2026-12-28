@@ -35,6 +35,15 @@ func snapshotOf(t *testing.T, b *Builder, h *hostRunner, repo *testRepo, tag str
 func diffOf(t *testing.T, h *hostRunner, b *Builder, old, now *Output, limits jobs.Limits) (*Diff, jobs.Code) {
 	t.Helper()
 
+	h.replace = nil
+
+	return diffBetween(t, b, old, now, limits)
+}
+
+// diffBetween runs the diff stage of the builder's own runner on two snapshots.
+func diffBetween(t *testing.T, b *Builder, old, now *Output, limits jobs.Limits) (*Diff, jobs.Code) {
+	t.Helper()
+
 	data, err := os.ReadFile(old.SnapshotPath)
 	if err != nil {
 		t.Fatal(err)
@@ -51,8 +60,6 @@ func diffOf(t *testing.T, h *hostRunner, b *Builder, old, now *Output, limits jo
 		out:    &Output{SnapshotPath: now.SnapshotPath},
 		folder: "",
 	}
-
-	h.replace = nil
 
 	err = run.diff(context.Background())
 	if err != nil {

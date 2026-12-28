@@ -18,8 +18,10 @@ import (
 //
 //	MNDW_BUILD_IMAGE=<image> go test -tags 'podman buildimage' -run TestBuildImageDependencies ./internal/builder/
 //
-// It checks the one claim that a fake pnpm cannot: that the author's own files (.npmrc, .pnpmfile.cjs, a package
-// script, a Go toolchain line) do not change what the stage runs.
+// It checks what a fake pnpm and the Go of the computer that runs the tests cannot: that the author's own files (.npmrc,
+// .pnpmfile.cjs, a package script) do not change what the stage runs, and what the Go of the image does with the three
+// kinds of go.mod that matter: no requirements (no go.sum is needed), a toolchain line (nothing is fetched, the
+// installed Go is used) and a go line newer than the installed Go (refused).
 func TestBuildImageDependencies(t *testing.T) {
 	image := os.Getenv("MNDW_BUILD_IMAGE")
 
@@ -48,6 +50,8 @@ func TestBuildImageDependencies(t *testing.T) {
 	repo.write("p/.npmrc", "ignore-scripts=false\nregistry=https://evil.example.net/\nscript-shell=/bin/false\n")
 	repo.write("p/.pnpmfile.cjs", "require('fs').mkdirSync('node_modules', {recursive: true}); require('fs').writeFileSync('node_modules/ran-pnpmfile', '');\nmodule.exports = {}\n")
 	repo.write("q/go.mod", "module example.org/q\n\ngo 1.22\n\ntoolchain go1.99.0\n")
+	repo.write("r/go.mod", "module example.org/r\n\ngo 1.22\n")
+	repo.write("s/go.mod", "module example.org/s\n\ngo 1.99\n")
 	repo.commit("one")
 	git(t, repo.dir, "tag", "v1")
 
@@ -76,8 +80,28 @@ func TestBuildImageDependencies(t *testing.T) {
 		}
 	}
 
-	// A toolchain line asks for a Go that the image does not have; the Go command must not fetch one.
-	if code, _ = failureCode(t, b, jobOf(repo, "v1", "q"), &fakeReporter{}); code != jobs.CodeToolchainNotAllowed {
-		t.Fatalf("a toolchain line: code = %q, want %q", code, jobs.CodeToolchainNotAllowed)
+	// A module with no requirements needs no go.sum. (Go 1.26 writes "Require": null in the JSON of go mod edit: a stage
+	// that looked for the word refused every plugin whose backend uses only the standard library.)
+	if code, _ = failureCode(t, b, jobOf(repo, "v1", "r"), &fakeReporter{}); code != jobs.CodeNone {
+		t.Fatalf("a module with no requirements: code = %q, want none", code)
+	}
+
+	// A toolchain line names a Go that the image does not have. GOTOOLCHAIN=local is no error for that: the installed
+	// Go is used and nothing is fetched, so the stage goes on and the tar holds no toolchain.
+	code, out = failureCode(t, b, jobOf(repo, "v1", "q"), &fakeReporter{})
+
+	if code != jobs.CodeNone {
+		t.Fatalf("a toolchain line: code = %q, want none", code)
+	}
+
+	for name := range readTar(t, out.DependenciesPath) {
+		if strings.Contains(name, "toolchain") {
+			t.Fatalf("a toolchain was fetched: %s", name)
+		}
+	}
+
+	// A go line newer than the installed Go cannot be built: that is the refusal.
+	if code, _ = failureCode(t, b, jobOf(repo, "v1", "s"), &fakeReporter{}); code != jobs.CodeToolchainNotAllowed {
+		t.Fatalf("a go line newer than the image's Go: code = %q, want %q", code, jobs.CodeToolchainNotAllowed)
 	}
 }
