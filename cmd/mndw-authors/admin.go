@@ -18,6 +18,10 @@ import (
 
 func commandStart(args []string) int {
 	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "job" && (args[i+1] == "enqueue" || args[i+1] == "show") {
+			return i
+		}
+
 		if args[i] == "admin" && (args[i+1] == "grant" || args[i+1] == "revoke" || args[i+1] == "reset-totp") {
 			return i
 		}
@@ -31,6 +35,10 @@ func commandStart(args []string) int {
 }
 
 func runOperatorCommand(ctx context.Context, settings config.Settings, args []string, stdout, stderr io.Writer) int {
+	if args[0] == "job" {
+		return runJobCommand(ctx, settings, args, stdout, stderr)
+	}
+
 	if settings.DataDir == "" {
 		return commandFailure(stderr, "server command", 0, "--data-dir is required; commands never create a database")
 	}

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -196,8 +197,8 @@ func TestExistingAccountsSurvivePluginRegistrationMigration(t *testing.T) {
 		t.Fatalf("existing account changed during migration: %q %q %d %d", name, address, admin, blocked)
 	}
 
-	if version, err := schemaVersion(context.Background(), current.DB()); err != nil || version != 5 {
-		t.Fatalf("want schema version 5, got %d (%v)", version, err)
+	if version, err := schemaVersion(context.Background(), current.DB()); err != nil || version != latestVersion(t) {
+		t.Fatalf("want schema version %d, got %d (%v)", latestVersion(t), version, err)
 	}
 
 	if count(t, current, "SELECT COUNT(*) FROM plugin_registrations") != 0 {
@@ -241,6 +242,99 @@ func TestExistingAccountsSurvivePluginRegistrationMigration(t *testing.T) {
 	}
 }
 
+func latestVersion(t *testing.T) int {
+	t.Helper()
+
+	list, err := embeddedMigrations.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return len(list)
+}
+
+func TestBuildJobsMigrationKeepsAccountsAndRegistrations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authors.db")
+	oldFiles := make(map[string]string)
+
+	for _, name := range []string{
+		"0001_accounts.sql",
+		"0002_request_limits.sql",
+		"0003_reset_links.sql",
+		"0004_admin_authentication.sql",
+		"0005_plugin_registrations.sql",
+	} {
+		data, err := fs.ReadFile(migrationFiles, "migrations/"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		oldFiles[name] = string(data)
+	}
+
+	old := openTest(t, path, source(oldFiles))
+
+	if _, err := old.DB().Exec(
+		`INSERT INTO accounts (email, email_key, display_name, display_name_key, author_id, password_hash, created_at)
+		VALUES ('person@example.org', 'person@example.org', 'Person', 'person', 'person-id', 'hash', 123)`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := old.DB().Exec(
+		`INSERT INTO plugin_registrations (account_id, name, name_fold, source_url, folder, license, created_at, updated_at)
+		VALUES (1, 'ping', 'ping', 'https://git.example.org/ping', '', 'MIT', 100, 100)`,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	current, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = current.Close() }()
+
+	if count(t, current, "SELECT COUNT(*) FROM accounts WHERE author_id = 'person-id'") != 1 ||
+		count(t, current, "SELECT COUNT(*) FROM plugin_registrations WHERE name = 'ping'") != 1 {
+		t.Fatal("the account and the registration must survive the migration")
+	}
+
+	if count(t, current, "SELECT COUNT(*) FROM build_jobs") != 0 {
+		t.Fatal("the queue starts empty")
+	}
+
+	insert := func(state, source, tag string, attempts int) error {
+		_, err := current.DB().Exec(
+			`INSERT INTO build_jobs (state, source_url, tag, folder, created_at, attempts) VALUES (?, ?, ?, '', 1, ?)`,
+			state, source, tag, attempts)
+
+		return err
+	}
+
+	if err := insert("queued", "https://git.example.org/ping", "v1.0.0", 0); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, refused := range []struct {
+		why, state, source, tag string
+		attempts                int
+	}{
+		{"a state outside the list", "paused", "https://git.example.org/ping", "v1", 0},
+		{"an empty address", "queued", "", "v1", 0},
+		{"an empty tag", "queued", "https://git.example.org/ping", "", 0},
+		{"a negative attempt count", "queued", "https://git.example.org/ping", "v1", -1},
+	} {
+		if err := insert(refused.state, refused.source, refused.tag, refused.attempts); err == nil {
+			t.Errorf("the table must refuse %s", refused.why)
+		}
+	}
+}
+
 func oldAccountMigrations(t *testing.T) migrationSource {
 	t.Helper()
 
@@ -267,7 +361,7 @@ func TestOpenExistingRefusesOldSchemaWithoutMigrating(t *testing.T) {
 	}
 
 	_, err := OpenExisting(context.Background(), path)
-	if err == nil || err.Error() != "the database is at schema version 3, this program needs 5: start the new service first" {
+	if err == nil || err.Error() != fmt.Sprintf("the database is at schema version 3, this program needs %d: start the new service first", latestVersion(t)) {
 		t.Fatalf("an operator command must refuse schema version 3 with the upgrade instruction: %v", err)
 	}
 
@@ -290,7 +384,7 @@ func TestOldCommandRefusesNewServiceSchema(t *testing.T) {
 	}
 
 	_, err = openExisting(context.Background(), path, oldAccountMigrations(t))
-	if err == nil || err.Error() != "the database is at schema version 5, this program needs 3: start the new service first" {
+	if err == nil || err.Error() != fmt.Sprintf("the database is at schema version %d, this program needs 3: start the new service first", latestVersion(t)) {
 		t.Fatalf("an older command must refuse the newer service schema: %v", err)
 	}
 
@@ -301,7 +395,7 @@ func TestOldCommandRefusesNewServiceSchema(t *testing.T) {
 
 	defer func() { _ = check.Close() }()
 
-	if version, versionErr := schemaVersion(context.Background(), check.DB()); versionErr != nil || version != 5 {
+	if version, versionErr := schemaVersion(context.Background(), check.DB()); versionErr != nil || version != latestVersion(t) {
 		t.Fatalf("the old command must not change the new service schema: version %d (%v)", version, versionErr)
 	}
 }

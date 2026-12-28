@@ -344,6 +344,43 @@ it), the project id and the IP address of the server. By its published privacy p
   training or profiling;
 - once the recipient's server has accepted a letter, it is out of the provider's hands.
 
+## Builds
+
+A build job takes a repository address, a tag and an optional folder, and ends with the commit the tag pointed at, a
+snapshot of that commit's sources and, when there is an earlier approved snapshot, a difference to it. The service keeps
+the queue and the files; it never reads a repository itself; a separate builder program will.
+
+- **Queue.** A job is `queued`, `running`, `succeeded` or `failed`; the last two are final and nothing changes them
+  later. A builder takes a job with a lease (90 seconds, renewed by every progress call). A lease that runs out puts
+  the job back once; the second time it fails with `builder-lost`. An answer that arrives after that changes nothing.
+  Time comes from the service's clock only, so a builder cannot make a lease longer.
+- **Socket.** The builder talks to the service over a Unix socket (`jobs_socket`, default `/run/mndw-authors/jobs.sock`,
+  mode 0660, group `jobs_socket_group`), with the worker token (`BUILDER_TOKEN` in the secrets file, at least 32
+  characters, compared in constant time, never logged). There are four calls: take a job, report progress and log, send
+  the result, and download the previous snapshot. There is no call that makes a job; jobs come from the service's own
+  code and from the operator commands below. Sizes, types and times are bounded; the result is a multipart body in a
+  fixed order, and the service writes the snapshot again in its own canonical form (see `internal/snapshot`) instead of
+  keeping the builder's bytes. A body that ends early leaves the job running (the builder may send it again); a body that
+  breaks the protocol fails the job with `builder-error`. One result upload runs at a time; a second is answered 429
+  before its body is read. A snapshot may not hold a `.git` or a `node_modules` folder (in any letter case), so the
+  locked packages are always the ones the installer fetches.
+- **Failure codes** are the only failure text that is stored or shown: `canceled`, `builder-lost`, `builder-error`,
+  `tag-not-found`, `tag-not-commit`, `tag-moved`, `host-not-allowed`, `source-unavailable`, `source-too-large`,
+  `source-invalid`, `folder-not-found`, `lockfile-missing`, `go-sum-missing`, `dependencies-failed`,
+  `dependencies-too-large`, `toolchain-not-allowed`, `time-limit`. The list is in `internal/jobs/codes.go`.
+- **Operator commands.** `mndw-authors job enqueue [--previous N] <address> <tag> [folder]` and `job show <n>` work on
+  the data folder, as the account commands do.
+- **Egress proxy** (`internal/builder/egress`). A build container has no network. The builder runs one small proxy per
+  stage on a Unix socket that is mounted into the container; the proxy tunnels `CONNECT host:443` for the hosts of that
+  stage only, looks the name up itself, refuses every loopback, private, link-local, shared (CGNAT), multicast,
+  unspecified, documentation and special address (also inside IPv4-in-IPv6 forms and the server's own addresses), and
+  connects to the address it checked, not to the name. `internal/builder/egress/policy_test.go` has the table of ranges.
+- **Development.** With `--dev` the service takes `file://` sources and uses a fixed, public worker token, so a builder can be tried on a local repository; a server without `--dev` refuses that token in its secrets file. `--dev` is a command-line flag only: no setting, secret, job or socket
+  call turns it on, and a server without it refuses `file://` addresses at the queue and in the builder.
+
+Settings: `jobs_socket`, `jobs_socket_group` (config file); `BUILDER_TOKEN` (secrets file). Without a token the socket
+is not opened and no job runs.
+
 ## What it is not
 
 - It is not part of mndw and mndw does not depend on it. A Keenetic device never talks to this service; devices read

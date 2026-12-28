@@ -168,6 +168,22 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 
 	pluginService.Register(site)
 
+	jobsCtx, stopJobs := context.WithCancel(ctx)
+
+	jobsStopped, err := serveJobs(jobsCtx, settings, db, dataDir, logger)
+	if err != nil {
+		stopJobs()
+
+		return err
+	}
+
+	// The builder socket stops before the database closes, whichever way this function ends.
+	defer func() {
+		stopJobs()
+
+		<-jobsStopped
+	}()
+
 	ln, err := net.Listen("tcp", settings.Listen)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)

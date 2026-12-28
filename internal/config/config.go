@@ -9,7 +9,8 @@
 //  4. flags, which override the config file for the settings that have one.
 //
 // Config file keys: listen, base_url, data_dir, outbox_dir, mail_from, mail_project_id, signup_open,
-// reserved_plugin_names. Secrets file keys: MAIL_API_KEY and ADMIN_TOTP_KEY.
+// reserved_plugin_names, jobs_socket, jobs_socket_group. Secrets file keys: MAIL_API_KEY, ADMIN_TOTP_KEY and
+// BUILDER_TOKEN.
 // Flags: see Usage. The shutdown time and the request body cap are constants of the program, not settings.
 //
 // Development settings (a temporary database, letters written to a folder, plain http) need --dev, and --dev
@@ -44,6 +45,18 @@ const (
 
 	secretMailAPIKey   = "MAIL_API_KEY"
 	secretAdminTOTPKey = "ADMIN_TOTP_KEY"
+	secretBuilderToken = "BUILDER_TOKEN"
+
+	// DefaultJobsSocket is where the builder's socket is made when a token is set and the file names no other path.
+	DefaultJobsSocket = "/run/mndw-authors/jobs.sock"
+	// DevBuilderToken is the worker token of a development run. It is public: it only lets a program on the same
+	// machine use the builder socket of a server that runs with --dev, which listens on the user's own data folder.
+	DevBuilderToken = "mndw-authors-development-builder-token-not-secret"
+
+	// MinBuilderTokenLength is the shortest worker token.
+	MinBuilderTokenLength = 32
+	// maxSocketPath is the longest Unix socket path Linux accepts (108 with the end mark), with room left.
+	maxSocketPath = 100
 )
 
 var defaultReservedPluginNames = []string{"admin", "api", "mndw", "plugins", "system"}
@@ -68,6 +81,13 @@ type Settings struct {
 	// MailAPIKey is the mail provider's key.
 	MailAPIKey   Secret
 	AdminTOTPKey Secret
+	// BuilderToken is the worker token of the builder socket. Without it the socket is not opened and no build runs.
+	// With --dev it is the fixed DevBuilderToken.
+	BuilderToken Secret
+	// JobsSocket is the path of the builder's Unix socket. Empty means no socket (and no token).
+	JobsSocket string
+	// JobsSocketGroup is the group that may open the socket (mode 0660); empty means the owner only (0600).
+	JobsSocketGroup string
 	// SignupOpen allows new account requests. Development mode turns it on by default.
 	SignupOpen bool
 	// ReservedPluginNames are names authors cannot register, including look-alike spellings: the built-in defaults
@@ -85,6 +105,8 @@ type fileSettings struct {
 	MailProjectID       *string   `json:"mail_project_id"`
 	SignupOpen          *bool     `json:"signup_open"`
 	ReservedPluginNames *[]string `json:"reserved_plugin_names"`
+	JobsSocket          *string   `json:"jobs_socket"`
+	JobsSocketGroup     *string   `json:"jobs_socket_group"`
 }
 
 // newFlagSet builds the flag set for both Load and Usage.
@@ -114,7 +136,7 @@ func Usage() string {
 
 	out.WriteString("Usage: mndw-authors [flags]\n\nFlags override the config file; secrets come from the secrets file only.\n\n")
 	fs.PrintDefaults()
-	out.WriteString("\nOperator commands: admin grant, admin revoke, admin reset-totp, account block, account unblock, account delete, account export.\n")
+	out.WriteString("\nOperator commands: admin grant, admin revoke, admin reset-totp, account block, account unblock, account delete, account export, job enqueue, job show.\n")
 
 	return out.String()
 }
@@ -209,6 +231,8 @@ func applyConfigFile(s *Settings, path string) (bool, error) {
 	setString(&s.OutboxDir, f.OutboxDir)
 	setString(&s.MailFrom, f.MailFrom)
 	setString(&s.MailProjectID, f.MailProjectID)
+	setString(&s.JobsSocket, f.JobsSocket)
+	setString(&s.JobsSocketGroup, f.JobsSocketGroup)
 
 	if f.ReservedPluginNames != nil {
 		// Added to the defaults: a list of one private name must not unprotect "mndw" and "admin".
@@ -314,6 +338,8 @@ func (s *Settings) finish() error {
 		s.checkMail(add)
 	}
 
+	s.checkJobs(add)
+
 	if s.AdminTOTPKey.IsSet() {
 		key, err := base64.StdEncoding.Strict().DecodeString(s.AdminTOTPKey.Reveal())
 		if err != nil || len(key) != 32 {
@@ -322,6 +348,53 @@ func (s *Settings) finish() error {
 	}
 
 	return errors.Join(problems...)
+}
+
+// checkJobs judges the builder socket settings. The token and the socket belong together: one without the other is a
+// mistake that would look like "no builder" at run time. A development run has the fixed token and a socket in its
+// data folder (the caller picks the path when it is empty); it refuses a group and a token of its own.
+func (s *Settings) checkJobs(add func(format string, args ...any)) {
+	if s.Dev {
+		if s.BuilderToken.IsSet() {
+			add("BUILDER_TOKEN: --dev uses its fixed token; remove it from the secrets file")
+		}
+
+		if s.JobsSocketGroup != "" {
+			add("jobs_socket_group: a group is a server setting and not for --dev")
+		}
+
+		s.BuilderToken = NewSecret(DevBuilderToken)
+
+		if s.JobsSocket != "" && !filepath.IsAbs(s.JobsSocket) {
+			add("jobs_socket: must be an absolute path")
+		}
+
+		return
+	}
+
+	if !s.BuilderToken.IsSet() {
+		if s.JobsSocket != "" || s.JobsSocketGroup != "" {
+			add("jobs_socket: the builder socket needs BUILDER_TOKEN in the secrets file")
+		}
+
+		return
+	}
+
+	if len(s.BuilderToken.Reveal()) < MinBuilderTokenLength {
+		add("BUILDER_TOKEN: must be at least %d characters", MinBuilderTokenLength)
+	}
+
+	if s.BuilderToken.Reveal() == DevBuilderToken {
+		add("BUILDER_TOKEN: this is the published development token; make a token of your own")
+	}
+
+	if s.JobsSocket == "" {
+		s.JobsSocket = DefaultJobsSocket
+	}
+
+	if !filepath.IsAbs(s.JobsSocket) || len(s.JobsSocket) > maxSocketPath {
+		add("jobs_socket: must be an absolute path of at most %d characters", maxSocketPath)
+	}
 }
 
 // AdminTOTPKeyBytes returns the decoded AES key when configured.

@@ -1,0 +1,91 @@
+package jobs
+
+// Code is the short, fixed reason a job failed. It is the only failure text that crosses the socket and that is
+// stored: a code never holds a path, an address or any text an author or a container wrote. The pages turn a code
+// into a sentence (English and Russian) from the catalog.
+type Code string
+
+const (
+	// CodeNone is the code of a job that did not fail.
+	CodeNone Code = ""
+	// CodeCanceled: the author or an administrator stopped the job.
+	CodeCanceled Code = "canceled"
+	// CodeBuilderLost: the builder stopped answering twice in a row.
+	CodeBuilderLost Code = "builder-lost"
+	// CodeBuilderError: the builder, or its answer, was broken: a protocol or an internal error, not the author's.
+	CodeBuilderError Code = "builder-error"
+	// CodeTagNotFound: the repository has no tag of that name.
+	CodeTagNotFound Code = "tag-not-found"
+	// CodeTagNotCommit: the tag does not lead straight to a commit (it points at another tag, a tree or a file).
+	CodeTagNotCommit Code = "tag-not-commit"
+	// CodeTagMoved: the tag pointed at another commit when the sources were fetched than when it was read.
+	CodeTagMoved Code = "tag-moved"
+	// CodeHostNotAllowed: the repository, or a redirect, led to a host the build may not reach.
+	CodeHostNotAllowed Code = "host-not-allowed"
+	// CodeSourceUnavailable: the repository could not be read (not found, private, refused, no answer).
+	CodeSourceUnavailable Code = "source-unavailable"
+	// CodeSourceTooLarge: the repository is larger than the cap.
+	CodeSourceTooLarge Code = "source-too-large"
+	// CodeSourceInvalid: the sources break a rule of the snapshot (a link that leaves the tree, a name that
+	// cannot be shown, two names that differ only in case, too many files).
+	CodeSourceInvalid Code = "source-invalid"
+	// CodeFolderNotFound: the plugin folder is not a folder of the sources.
+	CodeFolderNotFound Code = "folder-not-found"
+	// CodeLockfileMissing: the plugin has no pnpm-lock.yaml.
+	CodeLockfileMissing Code = "lockfile-missing"
+	// CodeGoSumMissing: the Go backend has dependencies and no go.sum.
+	CodeGoSumMissing Code = "go-sum-missing"
+	// CodeDependenciesFailed: the locked dependencies could not be installed or downloaded.
+	CodeDependenciesFailed Code = "dependencies-failed"
+	// CodeDependenciesTooLarge: the dependencies are larger than the cap.
+	CodeDependenciesTooLarge Code = "dependencies-too-large"
+	// CodeToolchainNotAllowed: the sources ask for a tool version that is not installed (a newer Go, another package
+	// manager); the build never downloads one.
+	CodeToolchainNotAllowed Code = "toolchain-not-allowed"
+	// CodeTimeLimit: a stage took longer than its time limit.
+	CodeTimeLimit Code = "time-limit"
+)
+
+var failureCodes = map[Code]bool{
+	CodeCanceled:             true,
+	CodeBuilderLost:          true,
+	CodeBuilderError:         true,
+	CodeTagNotFound:          true,
+	CodeTagNotCommit:         true,
+	CodeTagMoved:             true,
+	CodeHostNotAllowed:       true,
+	CodeSourceUnavailable:    true,
+	CodeSourceTooLarge:       true,
+	CodeSourceInvalid:        true,
+	CodeFolderNotFound:       true,
+	CodeLockfileMissing:      true,
+	CodeGoSumMissing:         true,
+	CodeDependenciesFailed:   true,
+	CodeDependenciesTooLarge: true,
+	CodeToolchainNotAllowed:  true,
+	CodeTimeLimit:            true,
+}
+
+// Valid reports whether c is a failure code of this list. A result with any other code is refused.
+func (c Code) Valid() bool {
+	return failureCodes[c]
+}
+
+// Stage names a step of a running job, as the builder reports it.
+type Stage string
+
+const (
+	StageResolving    Stage = "resolving"
+	StageFetching     Stage = "fetching"
+	StageDependencies Stage = "dependencies"
+	StageDiffing      Stage = "diffing"
+)
+
+func (s Stage) valid() bool {
+	switch s {
+	case "", StageResolving, StageFetching, StageDependencies, StageDiffing:
+		return true
+	}
+
+	return false
+}

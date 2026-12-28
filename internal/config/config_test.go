@@ -289,3 +289,86 @@ func TestSecretIsNeverPrinted(t *testing.T) {
 		}
 	}
 }
+
+const builderToken = "0123456789abcdef0123456789abcdef-builder"
+
+func productionFiles(t *testing.T, config, secrets string) []string {
+	t.Helper()
+
+	return []string{
+		"--config", writeFile(t, "config.json", `{"base_url": "https://authors.example.org", "data_dir": "/var/lib/authors", "mail_from": "authors@example.org"`+config+`}`, 0o644),
+		"--secrets", writeFile(t, "secrets.env", secrets, 0o600),
+	}
+}
+
+func TestTheBuilderSocketNeedsItsTokenAndTheTokenIsNeverShown(t *testing.T) {
+	s, err := Load(productionFiles(t, `, "jobs_socket_group": "mndw-jobs"`, "BUILDER_TOKEN="+builderToken+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if s.JobsSocket != DefaultJobsSocket || s.JobsSocketGroup != "mndw-jobs" || s.BuilderToken.Reveal() != builderToken {
+		t.Fatalf("the token opens the socket at its default path: %+v", s)
+	}
+
+	if strings.Contains(fmt.Sprintf("%v %+v %#v", s, s, s), builderToken) {
+		t.Fatal("the token must not print")
+	}
+
+	for name, tc := range map[string]struct {
+		config, secrets, want string
+	}{
+		"a socket without a token":        {`, "jobs_socket": "/run/x/jobs.sock"`, "", "needs BUILDER_TOKEN"},
+		"a group without a token":         {`, "jobs_socket_group": "g"`, "", "needs BUILDER_TOKEN"},
+		"a short token":                   {"", "BUILDER_TOKEN=short\n", "at least 32 characters"},
+		"the published development token": {"", "BUILDER_TOKEN=" + DevBuilderToken + "\n", "published development token"},
+		"a relative socket":               {`, "jobs_socket": "jobs.sock"`, "BUILDER_TOKEN=" + builderToken + "\n", "absolute path"},
+		"a socket path that is too long":  {`, "jobs_socket": "/` + strings.Repeat("a", 120) + `"`, "BUILDER_TOKEN=" + builderToken + "\n", "absolute path"},
+	} {
+		if _, err := Load(productionFiles(t, tc.config, tc.secrets)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want %q, got %v", name, tc.want, err)
+		}
+	}
+}
+
+func TestDevelopmentHasTheFixedTokenAndRefusesItsOwn(t *testing.T) {
+	s, err := Load([]string{"--dev"})
+	if err != nil || s.BuilderToken.Reveal() != DevBuilderToken || len(DevBuilderToken) < MinBuilderTokenLength {
+		t.Fatalf("--dev uses the fixed token: %+v %v", s, err)
+	}
+
+	secrets := writeFile(t, "secrets.env", "BUILDER_TOKEN="+builderToken+"\n", 0o600)
+
+	if _, err = Load([]string{"--dev", "--secrets", secrets}); err == nil || !strings.Contains(err.Error(), "BUILDER_TOKEN: --dev uses its fixed token") {
+		t.Fatalf("--dev must refuse a token of its own: %v", err)
+	}
+
+	group := writeFile(t, "config.json", `{"jobs_socket_group": "g"}`, 0o644)
+
+	if _, err = Load([]string{"--dev", "--config", group}); err == nil || !strings.Contains(err.Error(), "jobs_socket_group") {
+		t.Fatalf("--dev must refuse a socket group: %v", err)
+	}
+}
+
+func TestADevelopmentSwitchCannotComeFromAFile(t *testing.T) {
+	// A server that is not started with the --dev flag cannot take local sources: no file key turns development mode
+	// on or lets a local address through, and the strict reader refuses a key it does not know.
+	for _, key := range []string{`"dev": true`, `"allow_local": true`, `"allow_file_sources": true`, `"development": true`, `"jobs_dev": true`} {
+		config := writeFile(t, "config.json", `{"base_url": "https://authors.example.org", "data_dir": "/var/lib/authors", "mail_from": "authors@example.org", `+key+`}`, 0o644)
+
+		if _, err := Load([]string{"--config", config}); err == nil || !strings.Contains(err.Error(), "unknown field") {
+			t.Errorf("%s must be refused by the config file: %v", key, err)
+		}
+	}
+
+	secrets := writeFile(t, "secrets.env", "DEV=1\n", 0o600)
+
+	if _, err := Load([]string{"--secrets", secrets}); err == nil {
+		t.Error("a development key in the secrets file must be refused")
+	}
+
+	s, err := Load(productionFiles(t, "", ""))
+	if err != nil || s.Dev {
+		t.Fatalf("without the flag the settings are not development: %+v %v", s, err)
+	}
+}

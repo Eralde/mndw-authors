@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -536,7 +537,33 @@ type omittedExportField struct {
 	Reason string `json:"reason"`
 }
 
-var baseAccountExportOmissions = []omittedExportField{
+// buildJobColumns are the columns of the build queue. A job holds no account: it names a repository and a tag and
+// nothing that identifies a person beyond the address of the repository, which the registration (exported with its
+// account) already holds. The submission that refers to a job is the owner of that link.
+var buildJobColumns = []string{
+	"id", "state", "source_url", "tag", "folder", "previous_job_id", "created_at", "attempts", "lease_hash",
+	"lease_expires_at", "attempt_started_at", "finished_at", "stage", "commit_sha", "error_code", "log_size",
+	"log_truncated", "snapshot_size", "snapshot_sha256", "diffed", "patch_size", "patch_truncated", "lock_size",
+	"lock_truncated",
+}
+
+var baseAccountExportOmissions = slices.Concat(accountExportOmissionRows, buildJobOmissions())
+
+func buildJobOmissions() []omittedExportField {
+	omissions := make([]omittedExportField, 0, len(buildJobColumns))
+
+	for _, column := range buildJobColumns {
+		omissions = append(omissions, omittedExportField{
+			Table:  "build_jobs",
+			Field:  column,
+			Reason: "a build job holds no account; the submission that refers to it is exported with its own account",
+		})
+	}
+
+	return omissions
+}
+
+var accountExportOmissionRows = []omittedExportField{
 	{"accounts", "password_hash", "password verifier is a credential, not account content"},
 	{"accounts", "totp_secret", "authenticator seed is a credential"},
 	{"accounts", "totp_pending_secret", "unconfirmed authenticator seed is a credential"},

@@ -51,6 +51,10 @@ func applySecretsFile(s *Settings, path string) error {
 		s.AdminTOTPKey = NewSecret(v)
 	}
 
+	if v, ok := values[secretBuilderToken]; ok {
+		s.BuilderToken = NewSecret(v)
+	}
+
 	return nil
 }
 
@@ -75,7 +79,7 @@ func parseSecrets(data []byte) (map[string]string, error) {
 
 		key = strings.TrimSpace(key)
 
-		if key != secretMailAPIKey && key != secretAdminTOTPKey {
+		if key != secretMailAPIKey && key != secretAdminTOTPKey && key != secretBuilderToken {
 			return nil, fmt.Errorf("line %d: unknown key", i+1)
 		}
 
