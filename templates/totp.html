@@ -1,0 +1,14 @@
+{{define "content"}}<h1>{{.Title}}</h1>
+{{if .Data.MessageKey}}<p class="notice">{{.Notice .Data.MessageKey .Data.WaitKey}}</p>{{end}}
+{{if .Data.Failed}}<p class="notice">{{.T "totp.invalid"}}</p>{{end}}
+<p>{{.T "totp.prompt"}}</p>
+<form method="post" action="/totp">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<label>{{.T "totp.code"}} <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="16" required></label>
+<button type="submit">{{.T "totp.verify"}}</button>
+</form>
+<form method="post" action="/logout">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<button type="submit">{{.T "account.logout"}}</button>
+</form>
+{{end}}

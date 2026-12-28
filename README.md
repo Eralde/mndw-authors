@@ -42,6 +42,8 @@ are limited. Each limit counts in a fixed window that starts with the first requ
 | setting a password behind a reset link | client address | 30 per hour |
 | a wrong current password when changing the password | the account's address | 10 per 15 minutes |
 | changing the password | client address | 50 per 15 minutes |
+| a wrong authenticator or enrollment code | account address | 10 per 24 hours |
+| a wrong authenticator or enrollment code | client address | 50 per 15 minutes |
 
 A refused request gets a 429 page that says when to try again, sends no letter and costs no password hash. Only wrong
 passwords are counted: a sign-in or a password change with the right password gives its own count back. A limit that is
@@ -80,7 +82,7 @@ account uses and for one that none uses: the same status, the same headers and t
 address gets a letter, and it goes out after the answer, so the time of the answer tells nothing; a letter that cannot
 be sent shows only in the log. The link in the letter works once and for one hour (earlier links stay valid until one
 is used, then all end), and the page behind it sets the new password. A reset ends every session of the account and
-does not sign anyone in: a sign-in needs the password, and later the second proof that administrators will have. A
+does not sign anyone in: a sign-in needs the password, and an administrator must then enter a current authenticator code. A
 signed-in author changes the password on the account page with the current one; the other sessions end and the
 reset links end. Both ways send a letter to the address that says the password was changed. It holds no link that
 acts. A reset needs letters: when the service has no mail settings (see "Letters" below) the page says that reset is not
@@ -88,6 +90,110 @@ available.
 
 What is stored for it: a reset link is a SHA-256 of a random token, the account's number and the end of its hour. A
 request for an address that no account uses stores the same row with no account and nothing about the address.
+
+## Administrators and account commands
+
+### Prepare the authenticator key
+
+Generate 32 random bytes and encode them as base64:
+
+```sh
+openssl rand -base64 32
+```
+
+Put the result in the secrets file as one line: `ADMIN_TOTP_KEY=<base64 value>`. Set `SECRETS_FILE` to the path
+passed to the service as `--secrets`. Keep the secrets file at mode `0600`. Back up this key separately from the
+database. Restart the service after adding or changing the key. Outside `--dev`, the service refuses the published
+development key.
+
+```sh
+chmod 600 "$SECRETS_FILE"
+```
+
+### Grant an administrator
+
+Run commands in a shell as the operating system user that runs the service. Root and a different user are refused.
+Set `DATA_DIR` to the running service's data folder, `ADMIN_ID` and `ACCOUNT_ID` to existing author ids, and
+`COMMAND_LOG` to an operator-owned log file. For a normal service, also set `CONFIG_FILE`, `SECRETS_FILE`, and
+`BASE_URL` to the exact values used to start it. Keep these values in the same shell for the commands below. Set the
+service flags before `admin` or `account`; they must point to the running service's database. Choose one prefix:
+
+```sh
+# local service started with --dev --data-dir "$DATA_DIR"
+set -- --dev --data-dir "$DATA_DIR"
+```
+
+```sh
+# normal service
+set -- --config "$CONFIG_FILE" --secrets "$SECRETS_FILE" --data-dir "$DATA_DIR" --base-url "$BASE_URL"
+```
+
+The command examples use `"$@"` to put those flags first.
+
+Use the account's e-mail address or author id. Keep standard error in the operator log with `2>> "$COMMAND_LOG"`;
+standard output carries the one-use enrollment code, so keep it visible to the operator. Do not send that code by
+e-mail. Give it to the person through a separate channel.
+
+```sh
+mndw-authors "$@" admin grant "$ADMIN_ID" 2>> "$COMMAND_LOG"
+```
+
+The administrator signs in with the account password. The enrollment page asks for the one-use code before it shows
+the secret and `otpauth://` setup line. Add the account to an authenticator app, then enter its current six-digit
+code. The secret is shown only during setup. The next sign-in needs both the password and a current authenticator
+code.
+
+### When a code or device is lost
+
+Wrong codes you did not type mean somebody may know the password. Reset the password through its reset letter. That
+ends all sessions. Then wait for the account's 24-hour code window to end, or have the operator reset TOTP. If the
+mailbox may also be compromised, block the account first.
+
+```sh
+mndw-authors "$@" admin reset-totp "$ADMIN_ID" 2>> "$COMMAND_LOG"
+```
+
+If the enrollment code was used by somebody else, revoke admin access at once, change the account password after
+signing in again, then grant admin access and send the new one-use code through a separate channel.
+
+```sh
+mndw-authors "$@" admin revoke "$ADMIN_ID" 2>> "$COMMAND_LOG"
+mndw-authors "$@" admin grant "$ADMIN_ID" 2>> "$COMMAND_LOG"
+```
+
+If the phone is lost, run `admin reset-totp` and deliver its new enrollment code through a separate channel. If the
+key is lost, restore the matching key backup. If that backup is gone, set a new key, restart the service, then run
+`admin reset-totp` for each administrator. The stored seeds sealed with the old key cannot be opened.
+
+### Block, delete, and export an account
+
+Blocking ends sessions and deletes reset links. A blocked account cannot sign in or use a reset link. Unblocking
+allows a new sign-in, but does not restore old sessions or links.
+
+```sh
+mndw-authors "$@" account block "$ACCOUNT_ID" 2>> "$COMMAND_LOG"
+mndw-authors "$@" account unblock "$ACCOUNT_ID" 2>> "$COMMAND_LOG"
+```
+
+Deletion asks the operator to type the address again. `--yes` skips that prompt. The database row, author id, display
+name and creation time stay so published plugin records can still name the author. The address, password hash,
+sessions, reset and sign-up links, account counters and authenticator data are removed. Backups and earlier service
+logs are not changed. Mail sent before deletion may remain in the provider's records under its retention policy.
+
+```sh
+mndw-authors "$@" account delete "$ACCOUNT_ID" --yes 2>> "$COMMAND_LOG"
+```
+
+Export writes the account's service data as JSON to standard output and names omitted credentials with their reasons.
+The exported account-pair counters include client IP addresses. Review the output before giving it to the account
+owner. Client-only counters are not included.
+
+```sh
+mndw-authors "$@" account export "$ACCOUNT_ID" 2>> "$COMMAND_LOG"
+```
+
+Commands use the running service's database and never start another server. Each command writes one status line to
+standard error with the numeric account id. The grant and reset-totp enrollment codes go to standard output.
 
 ## Letters
 
@@ -117,8 +223,8 @@ On the server, the config file (JSON, passed as `--config`) gets two settings ne
 }
 ```
 
-The secrets file (passed as `--secrets`) holds the key as one `KEY=VALUE` line: no quotes, no spaces, no other text.
-Its mode must be `0600`, or the service refuses to start (`chmod 600 <file>`):
+The secrets file (passed as `--secrets`) holds one `KEY=VALUE` line for each secret: no quotes or spaces around the
+equals sign. Its mode must be `0600`, or the service refuses to start:
 
 ```text
 MAIL_API_KEY=<secret key>
@@ -135,6 +241,7 @@ Which settings do what:
 | `mail_from` | config file | the sender, `Name <address>` |
 | `mail_project_id` | config file | the provider's project that the letters belong to; not a secret |
 | `MAIL_API_KEY` | secrets file | the secret key of the API key; never printed or logged |
+| `ADMIN_TOTP_KEY` | secrets file | base64 for 32 random bytes used to encrypt authenticator seeds; never printed or logged |
 
 - With both `mail_project_id` and `MAIL_API_KEY` the service sends letters, and `signup_open: true` is allowed.
 - With neither, the service still starts, but sends no letter: `signup_open: true` is refused, so sign-up stays

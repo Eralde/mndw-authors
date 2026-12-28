@@ -22,6 +22,7 @@ const (
 	actionReset
 	actionSetPassword
 	actionChange
+	actionTOTP
 	// actionResetLetter is counted when a reset letter is really sent, after the answer.
 	actionResetLetter
 )
@@ -116,6 +117,98 @@ var rules = []rule{
 	{name: "set-password-client", actions: actionSetPassword, by: byClient, limit: 30, window: hour, message: "limit.set_password"},
 	{name: "change-account", actions: actionChange, by: byAddress, limit: 10, window: 15 * time.Minute, message: "limit.change", clearedByRightPassword: true},
 	{name: "change-client", actions: actionChange, by: byClient, limit: 50, window: 15 * time.Minute, message: "limit.change"},
+	{name: "totp-account-day", actions: actionTOTP, by: byAddress, limit: 10, window: day, message: "limit.totp"},
+	{name: "totp-client", actions: actionTOTP, by: byClient, limit: 50, window: 15 * time.Minute, message: "limit.totp"},
+}
+
+var accountlessLimitRules = map[string]string{
+	"signup-client-hour":        "the counter is shared by every account using this client",
+	"signup-client-day":         "the counter is shared by every account using this client",
+	"signup-service-day":        "the counter is shared by the whole service",
+	"reset-letters-service-day": "the counter is shared by the whole service",
+	"login-client":              "the counter is shared by every account using this client",
+	"create-client":             "the counter is shared by every account using this client",
+	"reset-client-hour":         "the counter is shared by every account using this client",
+	"reset-client-day":          "the counter is shared by every account using this client",
+	"set-password-client":       "the counter is shared by every account using this client",
+	"change-client":             "the counter is shared by every account using this client",
+	"totp-client":               "the counter is shared by every account using this client",
+}
+
+type accountLimitScope struct {
+	rule       string
+	key        string
+	pairSuffix bool
+}
+
+func limitScopesForAccount(emailKey string, all []rule) ([]accountLimitScope, error) {
+	scopes := make([]accountLimitScope, 0)
+	seenUnscoped := make(map[string]bool)
+
+	for _, current := range all {
+		switch current.by {
+		case byAddress:
+			if emailKey == "" {
+				continue
+			}
+
+			key := emailKey
+
+			if current.ignoreTag {
+				key = withoutTag(key)
+			}
+
+			scopes = append(scopes, accountLimitScope{rule: current.name, key: key})
+		case byPair:
+			if emailKey == "" {
+				continue
+			}
+
+			scopes = append(scopes, accountLimitScope{rule: current.name, key: emailKey, pairSuffix: true})
+		case byClient, byService:
+			if accountlessLimitRules[current.name] == "" {
+				return nil, fmt.Errorf("limit rule %q has no account scope or holds-none reason", current.name)
+			}
+
+			seenUnscoped[current.name] = true
+		default:
+			return nil, fmt.Errorf("limit rule %q has an unknown key kind", current.name)
+		}
+	}
+
+	for name := range accountlessLimitRules {
+		if !seenUnscoped[name] {
+			return nil, fmt.Errorf("holds-none limit rule %q is missing from the rule table", name)
+		}
+	}
+
+	return scopes, nil
+}
+
+func accountLimitPredicate(emailKey string, all []rule) (string, []any, error) {
+	scopes, err := limitScopesForAccount(emailKey, all)
+	if err != nil {
+		return "", nil, err
+	}
+
+	if len(scopes) == 0 {
+		return "0", nil, nil
+	}
+
+	conditions := make([]string, 0, len(scopes))
+	args := make([]any, 0, len(scopes)*2)
+
+	for _, scope := range scopes {
+		if scope.pairSuffix {
+			conditions = append(conditions, "(rule = ? AND instr(key, '|') > 0 AND substr(key, instr(key, '|') + 1) = ?)")
+		} else {
+			conditions = append(conditions, "(rule = ? AND key = ?)")
+		}
+
+		args = append(args, scope.rule, scope.key)
+	}
+
+	return "(" + strings.Join(conditions, " OR ") + ")", args, nil
 }
 
 // held is a counted attempt, so that it can be taken back.
@@ -165,6 +258,14 @@ func (s *Service) count(ctx context.Context, a action, emailKey, client string) 
 
 	now := s.clock.Now()
 	stored := toStored(now)
+	var accountID int64
+
+	if emailKey != "" {
+		err = tx.QueryRowContext(ctx, "SELECT id FROM accounts WHERE email_key = ?", emailKey).Scan(&accountID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, fmt.Errorf("look up account for a limit: %w", err)
+		}
+	}
 
 	if _, err = tx.ExecContext(ctx, "DELETE FROM request_limits WHERE window_ends_at <= ?", stored); err != nil {
 		return nil, nil, fmt.Errorf("remove expired counters: %w", err)
@@ -222,17 +323,19 @@ func (s *Service) count(ctx context.Context, a action, emailKey, client string) 
 			stopped = &refusal{message: current.rule.message, wait: wait}
 		}
 
-		if !current.logged {
+		if !current.logged || a&actionTOTP != 0 {
 			toLog = append(toLog, current.rule.name)
 
-			_, err = tx.ExecContext(
-				ctx,
-				"UPDATE request_limits SET logged = 1 WHERE rule = ? AND key = ?",
-				current.rule.name,
-				current.key,
-			)
-			if err != nil {
-				return nil, nil, fmt.Errorf("mark a refusal as logged: %w", err)
+			if !current.logged {
+				_, err = tx.ExecContext(
+					ctx,
+					"UPDATE request_limits SET logged = 1 WHERE rule = ? AND key = ?",
+					current.rule.name,
+					current.key,
+				)
+				if err != nil {
+					return nil, nil, fmt.Errorf("mark a refusal as logged: %w", err)
+				}
 			}
 		}
 	}
@@ -258,7 +361,7 @@ func (s *Service) count(ctx context.Context, a action, emailKey, client string) 
 	}
 
 	for _, name := range toLog {
-		s.log.Warn("request limit reached", "rule", name)
+		s.log.Warn("request limit reached", "account", accountID, "rule", name)
 	}
 
 	if stopped != nil {

@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	// The driver is pure Go, so the binary cross-builds and the server needs no C toolchain.
@@ -31,6 +32,78 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return open(ctx, path, embeddedMigrations)
 }
 
+// OpenExisting opens a database for a server command without creating it or changing its ownership or permissions.
+func OpenExisting(ctx context.Context, path string) (*Store, error) {
+	return openExisting(ctx, path, embeddedMigrations)
+}
+
+func openExisting(ctx context.Context, path string, source migrationSource) (*Store, error) {
+	return openExistingAs(ctx, path, source, uint32(os.Geteuid()))
+}
+
+func openExistingAs(ctx context.Context, path string, source migrationSource, currentUID uint32) (*Store, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve the database path: %w", err)
+	}
+
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return nil, fmt.Errorf("open the existing database: %w", err)
+	}
+
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		return nil, errors.New("the database must be a regular file with mode 0600")
+	}
+
+	owner, ok := info.Sys().(*syscall.Stat_t)
+
+	if !ok || owner.Uid != currentUID {
+		return nil, errors.New("the database must be owned by the current user")
+	}
+
+	db, err := sql.Open("sqlite", dsn(abs, true))
+	if err != nil {
+		return nil, fmt.Errorf("open the existing database: %w", err)
+	}
+
+	s := &Store{db: db}
+
+	if err = connect(ctx, db); err != nil {
+		_ = db.Close()
+
+		return nil, fmt.Errorf("open the existing database: %w", err)
+	}
+
+	migrations, err := source.load()
+	if err != nil {
+		_ = db.Close()
+
+		return nil, err
+	}
+
+	version, err := readSchemaVersion(ctx, db)
+	if err != nil {
+		_ = db.Close()
+
+		return nil, err
+	}
+
+	needed := 0
+
+	if len(migrations) > 0 {
+		needed = migrations[len(migrations)-1].version
+	}
+
+	if version != needed {
+		_ = db.Close()
+
+		return nil, fmt.Errorf("the database is at schema version %d, this program needs %d: start the new service first", version, needed)
+	}
+
+	return s, nil
+}
+
 func open(ctx context.Context, path string, source migrationSource) (*Store, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -45,7 +118,7 @@ func open(ctx context.Context, path string, source migrationSource) (*Store, err
 		return nil, err
 	}
 
-	db, err := sql.Open("sqlite", dsn(abs))
+	db, err := sql.Open("sqlite", dsn(abs, false))
 	if err != nil {
 		return nil, fmt.Errorf("open the database: %w", err)
 	}
@@ -116,13 +189,17 @@ func createPrivate(path string) error {
 // foreign keys, which SQLite leaves off by default. Transactions begin as "immediate": a transaction that reads
 // and then writes cannot wait for a lock it would have to upgrade (SQLite answers "busy" at once, whatever the busy
 // timeout), so every transaction takes the write lock when it begins and waits for it there.
-func dsn(path string) string {
+func dsn(path string, existing bool) string {
 	q := url.Values{}
 
 	q.Add("_pragma", "busy_timeout(5000)") // first: the later pragmas already wait for a lock
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_txlock", "immediate")
+
+	if existing {
+		q.Add("mode", "rw")
+	}
 
 	u := url.URL{Scheme: "file", Path: path, RawQuery: q.Encode()}
 

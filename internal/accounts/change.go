@@ -72,7 +72,7 @@ func (s *Service) postChangePassword(w http.ResponseWriter, r *http.Request) {
 
 	var oldHash string
 
-	err = s.db.DB().QueryRowContext(r.Context(), "SELECT password_hash FROM accounts WHERE id = ?", account.ID).Scan(&oldHash)
+	err = s.db.DB().QueryRowContext(r.Context(), "SELECT password_hash FROM accounts WHERE id = ? AND is_blocked = 0", account.ID).Scan(&oldHash)
 	if err != nil {
 		s.log.Error("read the password hash", "account", account.ID, "err", err)
 		s.giveBack(r.Context(), counted, false)
@@ -118,7 +118,7 @@ func (s *Service) postChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, expires, err := s.storePasswordChange(r.Context(), account.ID, cookie.Value, oldHash, newHash)
+	id, expires, err := s.storePasswordChange(r.Context(), account.ID, cookie.Value, oldHash, newHash, account.Admin)
 	if errors.Is(err, errPasswordChanged) {
 		s.accountFailed(w, r, http.StatusConflict, "account.changed_meanwhile", "")
 
@@ -143,6 +143,13 @@ func (s *Service) postChangePassword(w http.ResponseWriter, r *http.Request) {
 
 	http.SetCookie(w, renewed)
 	s.sendChangedNotice(r, account.ID, account.Email)
+
+	if account.Admin {
+		http.Redirect(w, r, "/totp?changed=1", http.StatusSeeOther)
+
+		return
+	}
+
 	http.Redirect(w, r, "/account?changed=1", http.StatusSeeOther)
 }
 
@@ -158,10 +165,10 @@ func (s *Service) changeHashFailed(w http.ResponseWriter, r *http.Request, err e
 	web.Error(w, r, http.StatusInternalServerError)
 }
 
-// storePasswordChange writes the new hash, ends the other sessions, gives this one a new id and CSRF token (it keeps
-// its creation time, so the absolute lifetime does not restart) and deletes the reset links, all or nothing. It
-// returns the new session id and the time the cookie ends.
-func (s *Service) storePasswordChange(ctx context.Context, accountID int64, sessionID, oldHash, newHash string) (string, time.Time, error) {
+// storePasswordChange writes the new hash, ends the other sessions, gives this one a new id and CSRF token, and
+// deletes the reset links, all or nothing. An admin starts a new half-open and absolute lifetime because the person
+// has just given both password and authenticator. It returns the new session id and the time the cookie ends.
+func (s *Service) storePasswordChange(ctx context.Context, accountID int64, sessionID, oldHash, newHash string, admin bool) (string, time.Time, error) {
 	id, err := randomToken()
 	if err != nil {
 		return "", time.Time{}, err
@@ -181,7 +188,7 @@ func (s *Service) storePasswordChange(ctx context.Context, accountID int64, sess
 
 	result, err := tx.ExecContext(
 		ctx,
-		"UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ?",
+		"UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ? AND is_blocked = 0",
 		newHash,
 		accountID,
 		oldHash,
@@ -201,13 +208,18 @@ func (s *Service) storePasswordChange(ctx context.Context, accountID int64, sess
 	}
 
 	var createdAt int64
+	now := toStored(s.clock.Now())
 
 	err = tx.QueryRowContext(
 		ctx,
-		"UPDATE sessions SET token_hash = ?, csrf_token = ?, last_seen_at = ? WHERE token_hash = ? AND account_id = ? RETURNING created_at",
+		`UPDATE sessions SET token_hash = ?, csrf_token = ?, last_seen_at = ?,
+		created_at = CASE WHEN ? THEN ? ELSE created_at END, admin_totp_verified = 0,
+		admin_enrollment_authorized = 0 WHERE token_hash = ? AND account_id = ? RETURNING created_at`,
 		hashToken(id),
 		csrf,
-		toStored(s.clock.Now()),
+		now,
+		admin,
+		now,
 		old,
 		accountID,
 	).Scan(&createdAt)
@@ -228,5 +240,7 @@ func (s *Service) storePasswordChange(ctx context.Context, accountID int64, sess
 		return "", time.Time{}, fmt.Errorf("finish a password change: %w", err)
 	}
 
-	return id, fromStored(createdAt).Add(authorAbsoluteLifetime), nil
+	_, absolute := lifetimes(admin)
+
+	return id, fromStored(createdAt).Add(absolute), nil
 }

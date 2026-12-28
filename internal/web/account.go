@@ -15,12 +15,14 @@ const (
 
 // Account is the signed-in account of a request.
 type Account struct {
-	ID          int64
-	Admin       bool
-	Email       string
-	DisplayName string
-	AuthorID    string
-	CSRFToken   string
+	ID                        int64
+	Admin                     bool
+	AdminVerified             bool
+	AdminEnrollmentAuthorized bool
+	Email                     string
+	DisplayName               string
+	AuthorID                  string
+	CSRFToken                 string
 }
 
 // reqState is shared between the request log (outermost) and the layers inside it, so the log can name the route
@@ -69,7 +71,7 @@ func RequireAccount(next http.Handler) http.Handler {
 // RequireAdmin lets a request through only when the signed-in account is an admin.
 func RequireAdmin(next http.Handler) http.Handler {
 	return RequireAccount(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a, _ := CurrentAccount(r.Context()); !a.Admin {
+		if a, _ := CurrentAccount(r.Context()); !a.Admin || !a.AdminVerified {
 			Error(w, r, http.StatusForbidden)
 
 			return
@@ -94,9 +96,25 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 
 			if ok {
 				r = r.WithContext(ContextWithAccount(r.Context(), a))
+
+				if a.Admin && !a.AdminVerified && (r.URL.Path == "/" || r.URL.Path == "/login") {
+					http.Redirect(w, r, "/totp", http.StatusSeeOther)
+
+					return
+				}
+
+				if a.Admin && !a.AdminVerified && !allowedBeforeAdminCode(r.URL.Path) {
+					Error(w, r, http.StatusForbidden)
+
+					return
+				}
 			}
 		}
 
 		next.ServeHTTP(w, r)
 	})
+}
+
+func allowedBeforeAdminCode(path string) bool {
+	return path == "/totp" || path == "/totp/enroll" || path == "/logout" || strings.HasPrefix(path, "/static/")
 }

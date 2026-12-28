@@ -50,6 +50,10 @@ type Options struct {
 	SignupOpen bool
 	// Password sets the password hash parameters; zero values take the production defaults. Tests pass cheap ones.
 	Password PasswordConfig
+	// TOTPKey encrypts authenticator seeds outside development mode.
+	TOTPKey []byte
+	// Dev enables the fixed authenticator seed and encryption key used only by local development.
+	Dev bool
 	// LetterTimeout is how long one letter may take to send; zero takes 30 s.
 	LetterTimeout time.Duration
 }
@@ -64,6 +68,7 @@ type Service struct {
 	baseURL    string
 	signupOpen bool
 	passwords  *passwordHasher
+	management *Management
 	// dummyHash is checked when a login names no usable account, so that an unknown address costs the same hash.
 	dummyHash string
 	site      *web.Server
@@ -95,6 +100,29 @@ func New(opts Options) (*Service, error) {
 		return nil, err
 	}
 
+	management, err := NewManagement(ManagementOptions{
+		Store:   opts.Store,
+		Clock:   opts.Clock,
+		Logger:  opts.Logger,
+		TOTPKey: opts.TOTPKey,
+		Dev:     opts.Dev,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if !opts.Dev && len(opts.TOTPKey) == 0 {
+		var admins int
+
+		if err = opts.Store.DB().QueryRowContext(context.Background(), "SELECT COUNT(*) FROM accounts WHERE is_admin = 1").Scan(&admins); err != nil {
+			return nil, errors.New("accounts: cannot check authenticator encryption setup")
+		}
+
+		if admins > 0 {
+			return nil, errors.New("accounts: ADMIN_TOTP_KEY is required while an administrator exists")
+		}
+	}
+
 	letterTimeout := opts.LetterTimeout
 
 	if letterTimeout <= 0 {
@@ -113,6 +141,7 @@ func New(opts Options) (*Service, error) {
 		signupOpen: opts.SignupOpen,
 		passwords:  passwords,
 		dummyHash:  dummyHash,
+		management: management,
 
 		letterTimeout: letterTimeout,
 		background:    background,
@@ -144,6 +173,11 @@ func (s *Service) Register(site *web.Server) {
 	site.HandleFunc("POST /reset", s.postReset)
 	site.HandleFunc("GET /reset/{token}", s.getResetLink)
 	site.HandleFunc("POST /reset/{token}", s.postResetLink)
+	site.HandleFunc("GET /totp/enroll", s.getTOTPEnroll)
+	site.HandleFunc("POST /totp/enroll", s.postTOTPEnroll)
+	site.HandleFunc("GET /totp", s.getTOTP)
+	site.HandleFunc("POST /totp", s.postTOTP)
+	site.Handle("GET /admin", web.RequireAdmin(http.HandlerFunc(s.getAdminHome)))
 	site.Handle("GET /account", web.RequireAccount(http.HandlerFunc(s.getAccount)))
 	site.Handle("POST /account/password", web.RequireAccount(http.HandlerFunc(s.postChangePassword)))
 	site.Handle("POST /logout", web.RequireAccount(http.HandlerFunc(s.postLogout)))

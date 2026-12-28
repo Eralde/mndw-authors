@@ -98,6 +98,36 @@ func TestChangingThePasswordEndsOtherSessionsRenewsThisOneAndEndsResetLinks(t *t
 	}
 }
 
+func TestOrdinaryPasswordChangeKeepsSessionCreationTime(t *testing.T) {
+	env, _ := newResetEnv(t, testOptions{})
+	cookie := loginCookie(t, env, "ann@example.org")
+	var before int64
+
+	if err := env.Store.DB().QueryRow("SELECT created_at FROM sessions").Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+
+	csrf := pageToken(t, env, cookie)
+
+	env.Clock.Advance(11 * time.Minute)
+
+	resp, _ := changePassword(t, env, cookie, csrf, goodPassword, newPassword)
+
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("ordinary password change must succeed: %d", resp.StatusCode)
+	}
+
+	var after int64
+
+	if err := env.Store.DB().QueryRow("SELECT created_at FROM sessions").Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+
+	if after != before {
+		t.Fatalf("an ordinary password change must preserve session creation time: before %d, after %d", before, after)
+	}
+}
+
 func TestAWrongCurrentPasswordChangesNothingAndCountsLikeALogin(t *testing.T) {
 	env, _ := newResetEnv(t, testOptions{})
 
@@ -176,7 +206,7 @@ func TestAChangeNeverOverwritesAResetThatHappenedMeanwhile(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, _, err = service.storePasswordChange(context.Background(), 1, strings.TrimPrefix(withCookie(cookie), sessionCookieName+"="), checked, hash)
+	_, _, err = service.storePasswordChange(context.Background(), 1, strings.TrimPrefix(withCookie(cookie), sessionCookieName+"="), checked, hash, false)
 	if !errors.Is(err, errPasswordChanged) {
 		t.Errorf("a change that checked the old password must not write over the reset: %v", err)
 	}
@@ -223,7 +253,7 @@ func TestARenewalNeverBringsBackAnOldPassword(t *testing.T) {
 					t.Fatal(hashErr)
 				}
 
-				if _, _, err = service.storePasswordChange(context.Background(), 1, "c", oldHash, newHash); err != nil {
+				if _, _, err = service.storePasswordChange(context.Background(), 1, "c", oldHash, newHash, false); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -238,7 +268,7 @@ func TestARenewalNeverBringsBackAnOldPassword(t *testing.T) {
 				t.Error("the renewal brought back the old password")
 			}
 
-			if _, err = service.createSession(context.Background(), record.id, record.hash); !errors.Is(err, errPasswordChanged) {
+			if _, err = service.createSession(context.Background(), record.id, record.hash, false); !errors.Is(err, errPasswordChanged) {
 				t.Errorf("the login that checked the old password must open no session: %v", err)
 			}
 
@@ -289,7 +319,7 @@ func TestASessionThatEndedMeanwhileChangesNothing(t *testing.T) {
 	}
 
 	// The person logged out in another tab: the session of the request is gone when the change is written.
-	if _, _, err = service.storePasswordChange(t.Context(), 1, "gone", oldHash, newHash); !errors.Is(err, errSessionEnded) {
+	if _, _, err = service.storePasswordChange(t.Context(), 1, "gone", oldHash, newHash, false); !errors.Is(err, errSessionEnded) {
 		t.Fatalf("want the session to have ended, got %v", err)
 	}
 

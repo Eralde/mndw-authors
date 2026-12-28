@@ -23,6 +23,7 @@ type testOptions struct {
 	// noSender builds the service as production does while sign-up is closed and no mail provider is set up.
 	noSender      bool
 	letterTimeout time.Duration
+	dev           bool
 }
 
 // cheapPasswords keeps the hash tests fast; the production cost is checked on the defaults, not by running it.
@@ -67,6 +68,7 @@ func newEnv(t *testing.T, opts testOptions) (*webtest.Env, *Service) {
 			BaseURL:    "https://authors.example.org",
 			SignupOpen: !opts.signupClosed,
 			Password:   opts.password,
+			Dev:        opts.dev,
 
 			LetterTimeout: opts.letterTimeout,
 		})

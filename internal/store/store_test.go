@@ -2,6 +2,9 @@ package store
 
 import (
 	"context"
+	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -130,6 +133,174 @@ func TestShippedMigrationsAreValid(t *testing.T) {
 
 	if v, err := schemaVersion(context.Background(), s.DB()); err != nil || v != len(want) {
 		t.Fatalf("want schema version %d, got %d (%v)", len(want), v, err)
+	}
+}
+
+func TestExistingAccountsSurviveAdminAuthenticationMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authors.db")
+	oldFiles := make(map[string]string)
+
+	for _, name := range []string{"0001_accounts.sql", "0002_request_limits.sql", "0003_reset_links.sql"} {
+		data, err := fs.ReadFile(migrationFiles, "migrations/"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		oldFiles[name] = string(data)
+	}
+
+	old := openTest(t, path, source(oldFiles))
+
+	if _, err := old.DB().Exec(
+		`INSERT INTO accounts (email, email_key, display_name, display_name_key, author_id, password_hash, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		"person@example.org",
+		"person@example.org",
+		"Person",
+		"person",
+		"person-id",
+		"stored-password-hash",
+		123,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	current, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = current.Close() }()
+
+	var name, address string
+	var admin, blocked int
+
+	if err := current.DB().QueryRow(
+		"SELECT display_name, email, is_admin, is_blocked FROM accounts WHERE author_id = ?",
+		"person-id",
+	).Scan(&name, &address, &admin, &blocked); err != nil {
+		t.Fatal(err)
+	}
+
+	if name != "Person" || address != "person@example.org" || admin != 0 || blocked != 0 {
+		t.Fatalf("existing account changed during migration: %q %q %d %d", name, address, admin, blocked)
+	}
+
+	if version, err := schemaVersion(context.Background(), current.DB()); err != nil || version != 4 {
+		t.Fatalf("want schema version 4, got %d (%v)", version, err)
+	}
+}
+
+func oldAccountMigrations(t *testing.T) migrationSource {
+	t.Helper()
+
+	oldFiles := make(map[string]string)
+
+	for _, name := range []string{"0001_accounts.sql", "0002_request_limits.sql", "0003_reset_links.sql"} {
+		data, err := fs.ReadFile(migrationFiles, "migrations/"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		oldFiles[name] = string(data)
+	}
+
+	return source(oldFiles)
+}
+
+func TestOpenExistingRefusesOldSchemaWithoutMigrating(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authors.db")
+	old := openTest(t, path, oldAccountMigrations(t))
+
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := OpenExisting(context.Background(), path)
+	if err == nil || err.Error() != "the database is at schema version 3, this program needs 4: start the new service first" {
+		t.Fatalf("an operator command must refuse schema version 3 with the upgrade instruction: %v", err)
+	}
+
+	check := openTest(t, path, oldAccountMigrations(t))
+
+	if version, versionErr := schemaVersion(context.Background(), check.DB()); versionErr != nil || version != 3 {
+		t.Fatalf("a command must not migrate the old service database: version %d (%v)", version, versionErr)
+	}
+}
+
+func TestOldCommandRefusesNewServiceSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authors.db")
+	newStore, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err = newStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = openExisting(context.Background(), path, oldAccountMigrations(t))
+	if err == nil || err.Error() != "the database is at schema version 4, this program needs 3: start the new service first" {
+		t.Fatalf("an older command must refuse the newer service schema: %v", err)
+	}
+
+	check, err := OpenExisting(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = check.Close() }()
+
+	if version, versionErr := schemaVersion(context.Background(), check.DB()); versionErr != nil || version != 4 {
+		t.Fatalf("the old command must not change the new service schema: version %d (%v)", version, versionErr)
+	}
+}
+
+func TestOpenExistingRefusesDatabaseOwnedByAnotherUser(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authors.db")
+	db := openTest(t, path, source(twoMigrations))
+
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	otherUID := uint32(os.Geteuid()) + 1
+
+	if _, err := openExistingAs(context.Background(), path, source(twoMigrations), otherUID); err == nil || err.Error() != "the database must be owned by the current user" {
+		t.Fatalf("an operator command must refuse a database owned by another user: %v", err)
+	}
+}
+
+func TestOpenExistingDoesNotCreateAMissingDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing", "authors.db")
+
+	if _, err := OpenExisting(context.Background(), path); err == nil {
+		t.Fatal("an operator command must refuse a missing database")
+	}
+
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the operator command created a database: %v", err)
+	}
+}
+
+func TestOpenExistingRefusesAnInsecureDatabaseMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authors.db")
+	s := openTest(t, path, source(twoMigrations))
+
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := OpenExisting(context.Background(), path); err == nil {
+		t.Fatal("operator commands must refuse a database readable by other users")
 	}
 }
 

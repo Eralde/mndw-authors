@@ -140,7 +140,7 @@ func (s *Service) storeReset(ctx context.Context, emailKey string, tokenHash []b
 		address sql.NullString
 	)
 
-	err = tx.QueryRowContext(ctx, "SELECT id, email FROM accounts WHERE email_key = ?", emailKey).Scan(&found, &address)
+	err = tx.QueryRowContext(ctx, "SELECT id, email FROM accounts WHERE email_key = ? AND is_blocked = 0", emailKey).Scan(&found, &address)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, "", fmt.Errorf("look up the address: %w", err)
 	}
@@ -167,7 +167,7 @@ func (s *Service) storeReset(ctx context.Context, emailKey string, tokenHash []b
 // address (a deleted account has none and no reset).
 const resetQuery = `SELECT accounts.id, accounts.email FROM reset_links
 	JOIN accounts ON accounts.id = reset_links.account_id
-	WHERE reset_links.token_hash = ? AND reset_links.expires_at > ? AND accounts.email_key IS NOT NULL`
+	WHERE reset_links.token_hash = ? AND reset_links.expires_at > ? AND accounts.email_key IS NOT NULL AND accounts.is_blocked = 0`
 
 type queryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
@@ -210,7 +210,8 @@ func (s *Service) getResetLink(w http.ResponseWriter, r *http.Request) {
 // postResetLink sets the new password. The link is checked before the password is hashed and again inside the
 // transaction that writes the hash, deletes every reset link of the account and ends every session. It does not sign
 // the person in: a reset proves a mailbox and nothing else, and an admin's sign-in will need a second proof, so a reset
-// never opens a session of any account. It also works while sign-up is closed.
+// never opens a session of any account; an administrator must enter a current authenticator code after signing in.
+// It also works while sign-up is closed.
 func (s *Service) postResetLink(w http.ResponseWriter, r *http.Request) {
 	if !web.ParseForm(w, r) {
 		return
@@ -320,7 +321,7 @@ func (s *Service) setPasswordFromLink(ctx context.Context, token string, account
 
 	err = tx.QueryRowContext(
 		ctx,
-		"UPDATE accounts SET password_hash = ? WHERE id = ? AND email_key IS NOT NULL RETURNING email_key",
+		"UPDATE accounts SET password_hash = ? WHERE id = ? AND email_key IS NOT NULL AND is_blocked = 0 RETURNING email_key",
 		hash,
 		id,
 	).Scan(&emailKey)

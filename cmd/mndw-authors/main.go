@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -47,6 +48,17 @@ func main() {
 // run starts the service and returns the exit code once ctx ends and everything is stopped. ready, when set, is
 // called with the address the server listens on, after the listener is open.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, ready func(addr string)) int {
+	if commandAt := commandStart(args); commandAt >= 0 {
+		settings, err := config.Load(args[:commandAt])
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "mndw-authors: configuration: %s\n", strings.ReplaceAll(err.Error(), "\n", "; "))
+
+			return 2
+		}
+
+		return runOperatorCommand(ctx, settings, args[commandAt:], stdout, stderr)
+	}
+
 	settings, err := config.Load(args)
 	if errors.Is(err, flag.ErrHelp) {
 		_, _ = fmt.Fprint(stdout, config.Usage())
@@ -105,6 +117,13 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 		return err
 	}
 
+	totpKey, err := settings.AdminTOTPKeyBytes()
+	if err != nil {
+		_ = db.Close()
+
+		return err
+	}
+
 	// The database closes last: after the server has stopped taking and finishing requests.
 	defer func() {
 		if closeErr := db.Close(); closeErr != nil {
@@ -120,6 +139,8 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 		Catalog:    catalog,
 		BaseURL:    settings.BaseURL,
 		SignupOpen: settings.SignupOpen,
+		TOTPKey:    totpKey,
+		Dev:        settings.Dev,
 	})
 	if err != nil {
 		return err

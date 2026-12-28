@@ -142,6 +142,8 @@ func TestAdminSessionsAreShorter(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	mustExec(t, env, "UPDATE sessions SET admin_totp_verified = 1")
+
 	env.Clock.Advance(adminIdleLifetime)
 
 	if resp, _ := env.Do(t, http.MethodGet, "/account", nil, "Cookie", withCookie(c)); resp.StatusCode != http.StatusSeeOther {
@@ -280,6 +282,8 @@ func TestAnAdminSessionEndsAtTheAbsoluteLimitEvenWhenUsed(t *testing.T) {
 	if err := exec(t, env, "UPDATE accounts SET is_admin = 1"); err != nil {
 		t.Fatal(err)
 	}
+
+	mustExec(t, env, "UPDATE sessions SET admin_totp_verified = 1")
 
 	status := func() int {
 		resp, _ := env.Do(t, http.MethodGet, "/account", nil, "Cookie", withCookie(cookie))

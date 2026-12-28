@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -352,7 +353,8 @@ func TestAccountRequirements(t *testing.T) {
 		{"private page, signed in", &web.Account{ID: 1}, "/private", 200, ""},
 		{"admin page, signed out", nil, "/admin", 303, "/login"},
 		{"admin page, plain account", &web.Account{ID: 1}, "/admin", 403, ""},
-		{"admin page, admin", &web.Account{ID: 2, Admin: true}, "/admin", 200, ""},
+		{"admin page, admin without code", &web.Account{ID: 2, Admin: true}, "/admin", 403, ""},
+		{"admin page, admin", &web.Account{ID: 2, Admin: true, AdminVerified: true}, "/admin", 200, ""},
 	}
 
 	for _, tc := range cases {
@@ -369,6 +371,22 @@ func TestAccountRequirements(t *testing.T) {
 				t.Errorf("want %d %q, got %d %q", tc.status, tc.location, resp.StatusCode, resp.Header.Get("Location"))
 			}
 		})
+	}
+}
+
+func TestRequireAdminRejectsHalfOpenAdmin(t *testing.T) {
+	request := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	account := web.Account{ID: 2, Admin: true}
+	request = request.WithContext(web.ContextWithAccount(request.Context(), account))
+	response := httptest.NewRecorder()
+	handler := web.RequireAdmin(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	handler.ServeHTTP(response, request)
+
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("an admin without an accepted code must be refused: got %d", response.Code)
 	}
 }
 

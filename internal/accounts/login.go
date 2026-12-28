@@ -24,8 +24,11 @@ type loginData struct {
 }
 
 type loginRecord struct {
-	id   int64
-	hash string
+	id      int64
+	hash    string
+	admin   bool
+	blocked bool
+	hasTOTP bool
 }
 
 func (s *Service) getLogin(w http.ResponseWriter, r *http.Request) {
@@ -101,7 +104,7 @@ func (s *Service) postLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !found || !matches {
+	if !found || !matches || record.blocked {
 		data.Failed = true
 
 		s.render(w, r, http.StatusOK, "login", "login.title", data)
@@ -129,20 +132,20 @@ func (s *Service) postLogin(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.signIn(w, r, record.id, data.Next, current)
+	s.signIn(w, r, record.id, data.Next, current, record.admin, record.hasTOTP)
 }
 
 // signIn gives the person a new session and sends them to next. A session id is never reused: the one the browser
 // already held, if any, ends here. A login passes the hash it checked as onlyIfHash; an empty value makes the session
 // unconditionally (the account was just created).
-func (s *Service) signIn(w http.ResponseWriter, r *http.Request, accountID int64, next, onlyIfHash string) {
+func (s *Service) signIn(w http.ResponseWriter, r *http.Request, accountID int64, next, onlyIfHash string, admin, hasTOTP bool) {
 	if old, cookieErr := r.Cookie(sessionCookieName); cookieErr == nil {
 		if err := s.deleteSession(r.Context(), old.Value); err != nil {
 			s.log.Error("end the session replaced by a sign-in", "err", err)
 		}
 	}
 
-	id, err := s.createSession(r.Context(), accountID, onlyIfHash)
+	id, err := s.createSession(r.Context(), accountID, onlyIfHash, admin)
 	if errors.Is(err, errPasswordChanged) {
 		s.render(w, r, http.StatusOK, "login", "login.title", loginData{Next: next, Failed: true})
 
@@ -156,7 +159,19 @@ func (s *Service) signIn(w http.ResponseWriter, r *http.Request, accountID int64
 		return
 	}
 
-	http.SetCookie(w, newSessionCookie(id, s.clock.Now()))
+	now := s.clock.Now()
+	cookie := newSessionCookie(id, now)
+
+	if admin {
+		cookie.Expires = now.Add(adminAbsoluteLifetime)
+		next = "/totp/enroll"
+
+		if hasTOTP {
+			next = "/totp"
+		}
+	}
+
+	http.SetCookie(w, cookie)
 	http.Redirect(w, r, next, http.StatusSeeOther)
 }
 
@@ -184,9 +199,9 @@ func (s *Service) findLogin(ctx context.Context, key string) (loginRecord, bool,
 
 	err := s.db.DB().QueryRowContext(
 		ctx,
-		"SELECT id, password_hash FROM accounts WHERE email_key = ?",
+		"SELECT id, password_hash, is_admin, is_blocked, totp_secret IS NOT NULL FROM accounts WHERE email_key = ?",
 		key,
-	).Scan(&record.id, &record.hash)
+	).Scan(&record.id, &record.hash, &record.admin, &record.blocked, &record.hasTOTP)
 	if errors.Is(err, sql.ErrNoRows) {
 		return loginRecord{}, false, nil
 	}
@@ -224,7 +239,7 @@ func (s *Service) heldHash(ctx context.Context, record loginRecord, password str
 func (s *Service) findLoginByID(ctx context.Context, id int64) (string, bool, error) {
 	var hash string
 
-	err := s.db.DB().QueryRowContext(ctx, "SELECT password_hash FROM accounts WHERE id = ?", id).Scan(&hash)
+	err := s.db.DB().QueryRowContext(ctx, "SELECT password_hash FROM accounts WHERE id = ? AND is_blocked = 0", id).Scan(&hash)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -247,7 +262,7 @@ func (s *Service) renewHash(ctx context.Context, record loginRecord, password st
 
 	result, err := s.db.DB().ExecContext(
 		ctx,
-		"UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ?",
+		"UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ? AND is_blocked = 0",
 		hash,
 		record.id,
 		record.hash,

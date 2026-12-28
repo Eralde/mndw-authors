@@ -22,6 +22,7 @@ const (
 	authorAbsoluteLifetime = 30 * 24 * time.Hour
 	adminIdleLifetime      = 2 * time.Hour
 	adminAbsoluteLifetime  = 12 * time.Hour
+	adminHalfOpenLifetime  = 10 * time.Minute
 )
 
 // lifetimes are the idle and absolute limits of a session of this kind of account.
@@ -40,7 +41,7 @@ var errPasswordChanged = errors.New("the password changed meanwhile")
 // createSession stores a session under a new random id and returns the id for the cookie. Expired sessions are
 // deleted here, at login, so no timer is needed. With onlyIfHash the session is stored only while the account still
 // holds that password hash, in the same statement.
-func (s *Service) createSession(ctx context.Context, accountID int64, onlyIfHash string) (string, error) {
+func (s *Service) createSession(ctx context.Context, accountID int64, onlyIfHash string, expectedAdmin bool) (string, error) {
 	id, err := randomToken()
 	if err != nil {
 		return "", err
@@ -64,14 +65,17 @@ func (s *Service) createSession(ctx context.Context, accountID int64, onlyIfHash
 	result, err := s.db.DB().ExecContext(
 		ctx,
 		`INSERT INTO sessions (token_hash, account_id, csrf_token, created_at, last_seen_at)
-		SELECT ?, ?, ?, ?, ? WHERE ? = '' OR EXISTS (SELECT 1 FROM accounts WHERE id = ? AND password_hash = ?)`,
+		SELECT ?, ?, ?, ?, ? WHERE EXISTS (
+			SELECT 1 FROM accounts WHERE id = ? AND is_blocked = 0 AND is_admin = ? AND (? = '' OR password_hash = ?)
+		)`,
 		hashToken(id),
 		accountID,
 		csrf,
 		now,
 		now,
-		onlyIfHash,
 		accountID,
+		expectedAdmin,
+		onlyIfHash,
 		onlyIfHash,
 	)
 	if err != nil {
@@ -125,9 +129,9 @@ func (s *Service) ResolveAccount(w http.ResponseWriter, r *http.Request) (web.Ac
 	}
 
 	var (
-		account             web.Account
-		createdAt, lastSeen int64
-		admin               int
+		account                               web.Account
+		createdAt, lastSeen                   int64
+		admin, verified, enrollmentAuthorized int
 	)
 
 	id := hashToken(cookie.Value)
@@ -135,11 +139,23 @@ func (s *Service) ResolveAccount(w http.ResponseWriter, r *http.Request) (web.Ac
 	err = s.db.DB().QueryRowContext(
 		r.Context(),
 		`SELECT accounts.id, accounts.email, accounts.display_name, accounts.author_id, accounts.is_admin,
-			sessions.csrf_token, sessions.created_at, sessions.last_seen_at
+			sessions.csrf_token, sessions.created_at, sessions.last_seen_at,
+			sessions.admin_totp_verified, sessions.admin_enrollment_authorized
 		FROM sessions JOIN accounts ON accounts.id = sessions.account_id
-		WHERE sessions.token_hash = ? AND accounts.email_key IS NOT NULL`,
+		WHERE sessions.token_hash = ? AND accounts.email_key IS NOT NULL AND accounts.is_blocked = 0`,
 		id,
-	).Scan(&account.ID, &account.Email, &account.DisplayName, &account.AuthorID, &admin, &account.CSRFToken, &createdAt, &lastSeen)
+	).Scan(
+		&account.ID,
+		&account.Email,
+		&account.DisplayName,
+		&account.AuthorID,
+		&admin,
+		&account.CSRFToken,
+		&createdAt,
+		&lastSeen,
+		&verified,
+		&enrollmentAuthorized,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		clearSessionCookie(w)
 
@@ -151,8 +167,20 @@ func (s *Service) ResolveAccount(w http.ResponseWriter, r *http.Request) (web.Ac
 	}
 
 	account.Admin = admin == 1
+	account.AdminVerified = account.Admin && verified == 1
+	account.AdminEnrollmentAuthorized = account.Admin && enrollmentAuthorized == 1
 	now := s.clock.Now()
 	idle, absolute := lifetimes(account.Admin)
+
+	if account.Admin && !account.AdminVerified && now.Sub(fromStored(createdAt)) >= adminHalfOpenLifetime {
+		if err := s.deleteSession(r.Context(), cookie.Value); err != nil {
+			return web.Account{}, false, fmt.Errorf("delete an expired half-open session: %w", err)
+		}
+
+		clearSessionCookie(w)
+
+		return web.Account{}, false, nil
+	}
 
 	if now.Sub(fromStored(lastSeen)) >= idle || now.Sub(fromStored(createdAt)) >= absolute {
 		if err := s.deleteSession(r.Context(), cookie.Value); err != nil {

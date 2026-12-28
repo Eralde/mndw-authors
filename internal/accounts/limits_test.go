@@ -124,6 +124,8 @@ func TestTheRulesAreTheAgreedOnes(t *testing.T) {
 		"set-password-client":       {actionSetPassword, byClient, 30, time.Hour},
 		"change-account":            {actionChange, byAddress, 10, 15 * time.Minute},
 		"change-client":             {actionChange, byClient, 50, 15 * time.Minute},
+		"totp-account-day":          {actionTOTP, byAddress, 10, 24 * time.Hour},
+		"totp-client":               {actionTOTP, byClient, 50, 15 * time.Minute},
 	}
 
 	if len(rules) != len(want) {
@@ -141,8 +143,8 @@ func TestTheRulesAreTheAgreedOnes(t *testing.T) {
 // the rule counts by, and are spread over the window so that no shorter rule on the same key fills first.
 func TestEveryRuleStopsItsActionAtItsLimit(t *testing.T) {
 	for _, r := range rules {
-		if r.actions == actionResetLetter {
-			// Counted by the letter after the answer, not by a request: TestTheResetLetterBudget... below.
+		if r.actions == actionResetLetter || r.actions == actionTOTP {
+			// These rules are counted at the point of a sent reset letter or authenticator form: dedicated tests cover them.
 			continue
 		}
 

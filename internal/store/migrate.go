@@ -89,6 +89,29 @@ func schemaVersion(ctx context.Context, db *sql.DB) (int, error) {
 	return int(version.Int64), nil
 }
 
+func readSchemaVersion(ctx context.Context, db *sql.DB) (int, error) {
+	var exists bool
+
+	if err := db.QueryRowContext(
+		ctx,
+		"SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+	).Scan(&exists); err != nil {
+		return 0, fmt.Errorf("read the schema version: %w", err)
+	}
+
+	if !exists {
+		return 0, nil
+	}
+
+	var version sql.NullInt64
+
+	if err := db.QueryRowContext(ctx, "SELECT MAX(version) FROM schema_migrations").Scan(&version); err != nil {
+		return 0, fmt.Errorf("read the schema version: %w", err)
+	}
+
+	return int(version.Int64), nil
+}
+
 // migrate applies the migrations that the database has not seen. Each one runs in its own transaction together
 // with its record, so a failing migration leaves nothing behind. A database newer than this binary is refused:
 // running old code on a newer schema could corrupt it.

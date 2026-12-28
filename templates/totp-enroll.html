@@ -1,0 +1,26 @@
+{{define "content"}}<h1>{{.Title}}</h1>
+{{if .Data.MessageKey}}<p class="notice">{{.Notice .Data.MessageKey .Data.WaitKey}}</p>{{end}}
+{{if .Data.EnrollmentCodeFailed}}<p class="notice">{{.T "totp.enroll_code_invalid"}}</p>{{end}}
+{{if .Data.Failed}}<p class="notice">{{.T "totp.invalid"}}</p>{{end}}
+{{if .Data.Authorized}}
+<p>{{.T "totp.enroll_instructions"}}</p>
+<p>{{.T "totp.secret"}}: <code>{{.Data.Secret}}</code></p>
+<p>{{.T "totp.uri"}}: <code>{{.Data.URI}}</code></p>
+<form method="post" action="/totp/enroll">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<label>{{.T "totp.code"}} <input type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="16" required></label>
+<button type="submit">{{.T "totp.verify"}}</button>
+</form>
+{{else}}
+<p>{{.T "totp.enroll_code_help"}}</p>
+<form method="post" action="/totp/enroll">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<label>{{.T "totp.enroll_code"}} <input type="text" name="enrollment_code" autocomplete="one-time-code" maxlength="64" required></label>
+<button type="submit">{{.T "totp.continue"}}</button>
+</form>
+{{end}}
+<form method="post" action="/logout">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<button type="submit">{{.T "account.logout"}}</button>
+</form>
+{{end}}

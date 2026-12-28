@@ -195,7 +195,7 @@ func (s *Service) postCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.signIn(w, r, accountID, "/account", "")
+	s.signIn(w, r, accountID, "/account", "", false, false)
 }
 
 func (s *Service) createFailed(w http.ResponseWriter, r *http.Request, status int, form createData, key string) {

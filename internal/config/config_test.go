@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,6 +15,8 @@ import (
 )
 
 const secretValue = "s3cret-value-1234"
+
+var totpKeyValue = base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
 
 func writeFile(t *testing.T, name, content string, mode os.FileMode) string {
 	t.Helper()
@@ -50,7 +53,7 @@ func TestLoadOrder(t *testing.T) {
 		"mail_from": "authors@example.org",
 		"mail_project_id": "project-1"
 	}`, 0o644)
-	secretsPath := writeFile(t, "secrets.env", "# comment\n\nMAIL_API_KEY = "+secretValue+"\n", 0o600)
+	secretsPath := writeFile(t, "secrets.env", "# comment\n\nMAIL_API_KEY = "+secretValue+"\nADMIN_TOTP_KEY="+totpKeyValue+"\n", 0o600)
 
 	s, err := Load([]string{"--config", configPath, "--secrets", secretsPath, "--listen", "127.0.0.1:9100"})
 	if err != nil {
@@ -67,6 +70,10 @@ func TestLoadOrder(t *testing.T) {
 
 	if s.MailAPIKey.Reveal() != secretValue {
 		t.Error("the secrets file must provide the key")
+	}
+
+	if got, keyErr := s.AdminTOTPKeyBytes(); keyErr != nil || string(got) != "0123456789abcdef0123456789abcdef" {
+		t.Errorf("the secrets file must provide the authenticator encryption key: %v", keyErr)
 	}
 }
 
@@ -106,6 +113,8 @@ func TestLoadRefuses(t *testing.T) {
 	signupOpenInProduction := writeFile(t, "open.json", `{"signup_open": true}`, 0o644)
 	secretInFile := writeFile(t, "config.json", `{"mail_api_key": "`+secretValue+`"}`, 0o644)
 	keyFile := writeFile(t, "secrets.env", "MAIL_API_KEY="+secretValue+"\n", 0o600)
+	devTOTPKey := writeFile(t, "totp.env", "ADMIN_TOTP_KEY="+totpKeyValue+"\n", 0o600)
+	badTOTPKey := writeFile(t, "bad-totp.env", "ADMIN_TOTP_KEY=not-base64\n", 0o600)
 	quotedKey := writeFile(t, "secrets.env", `MAIL_API_KEY="`+secretValue+`"`+"\n", 0o600)
 	spacedKey := writeFile(t, "secrets.env", "MAIL_API_KEY="+secretValue+" "+secretValue+"\n", 0o600)
 	projectOnly := writeFile(t, "project.json", `{"mail_from": "authors@example.org", "mail_project_id": "project-1"}`, 0o644)
@@ -130,6 +139,8 @@ func TestLoadRefuses(t *testing.T) {
 		{"a key without a project id", append([]string{"--config", keyOnly, "--secrets", keyFile}, prod...), "mail_project_id: required"},
 		{"a project id with a space", append([]string{"--config", spacedProject, "--secrets", keyFile}, prod...), "mail_project_id: must not hold spaces"},
 		{"a mail key with --dev", []string{"--dev", "--secrets", keyFile}, "MAIL_API_KEY: --dev writes letters to files"},
+		{"an authenticator key with --dev", []string{"--dev", "--secrets", devTOTPKey}, "ADMIN_TOTP_KEY: --dev uses its fixed test key"},
+		{"an invalid authenticator key", append([]string{"--secrets", badTOTPKey}, prod...), "ADMIN_TOTP_KEY: must be base64 for 32 random bytes"},
 		{"a project id with --dev", []string{"--dev", "--config", projectOnly}, "mail_project_id: --dev writes letters to files"},
 		{"a quoted key", append([]string{"--secrets", quotedKey}, prod...), "line 1: MAIL_API_KEY must not hold quotes"},
 		{"a key with a space", append([]string{"--secrets", spacedKey}, prod...), "line 1: MAIL_API_KEY must not hold quotes"},
@@ -218,13 +229,13 @@ func TestLoadHelp(t *testing.T) {
 		t.Fatalf("want flag.ErrHelp, got %v", err)
 	}
 
-	if !strings.Contains(Usage(), "--dev") {
-		t.Error("the usage text must list the flags")
+	if !strings.Contains(Usage(), "--dev") || !strings.Contains(Usage(), "admin grant") || !strings.Contains(Usage(), "account export") {
+		t.Error("the usage text must list flags and operator commands")
 	}
 }
 
 func TestSecretIsNeverPrinted(t *testing.T) {
-	s := Settings{MailAPIKey: NewSecret(secretValue), Listen: DefaultListen}
+	s := Settings{MailAPIKey: NewSecret(secretValue), AdminTOTPKey: NewSecret(totpKeyValue), Listen: DefaultListen}
 
 	var logged bytes.Buffer
 

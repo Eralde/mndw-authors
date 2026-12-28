@@ -9,7 +9,7 @@
 //  4. flags, which override the config file for the settings that have one.
 //
 // Config file keys: listen, base_url, data_dir, outbox_dir, mail_from, mail_project_id, signup_open. Secrets file keys:
-// MAIL_API_KEY.
+// MAIL_API_KEY and ADMIN_TOTP_KEY.
 // Flags: see Usage. The shutdown time and the request body cap are constants of the program, not settings.
 //
 // Development settings (a temporary database, letters written to a folder, plain http) need --dev, and --dev
@@ -19,6 +19,7 @@ package config
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -41,7 +42,8 @@ const (
 	// The reserved .invalid top-level domain cannot be a real address.
 	devMailFrom = "mndw authors (development) <authors@localhost.invalid>"
 
-	secretMailAPIKey = "MAIL_API_KEY"
+	secretMailAPIKey   = "MAIL_API_KEY"
+	secretAdminTOTPKey = "ADMIN_TOTP_KEY"
 )
 
 // Settings is everything the service needs to start.
@@ -62,7 +64,8 @@ type Settings struct {
 	// MailProjectID is the mail provider's project that letters belong to. It is not a secret.
 	MailProjectID string
 	// MailAPIKey is the mail provider's key.
-	MailAPIKey Secret
+	MailAPIKey   Secret
+	AdminTOTPKey Secret
 	// SignupOpen allows new account requests. Development mode turns it on by default.
 	SignupOpen bool
 }
@@ -105,6 +108,7 @@ func Usage() string {
 
 	out.WriteString("Usage: mndw-authors [flags]\n\nFlags override the config file; secrets come from the secrets file only.\n\n")
 	fs.PrintDefaults()
+	out.WriteString("\nOperator commands: admin grant, admin revoke, admin reset-totp, account block, account unblock, account delete, account export.\n")
 
 	return out.String()
 }
@@ -262,6 +266,10 @@ func (s *Settings) finish() error {
 			add("MAIL_API_KEY: --dev writes letters to files and never sends mail; remove it from the secrets file")
 		}
 
+		if s.AdminTOTPKey.IsSet() {
+			add("ADMIN_TOTP_KEY: --dev uses its fixed test key; remove it from the secrets file")
+		}
+
 		if s.DataDir != "" {
 			abs, err := filepath.Abs(s.DataDir)
 			if err != nil {
@@ -294,7 +302,28 @@ func (s *Settings) finish() error {
 		s.checkMail(add)
 	}
 
+	if s.AdminTOTPKey.IsSet() {
+		key, err := base64.StdEncoding.Strict().DecodeString(s.AdminTOTPKey.Reveal())
+		if err != nil || len(key) != 32 {
+			add("ADMIN_TOTP_KEY: must be base64 for 32 random bytes")
+		}
+	}
+
 	return errors.Join(problems...)
+}
+
+// AdminTOTPKeyBytes returns the decoded AES key when configured.
+func (s Settings) AdminTOTPKeyBytes() ([]byte, error) {
+	if !s.AdminTOTPKey.IsSet() {
+		return nil, nil
+	}
+
+	key, err := base64.StdEncoding.Strict().DecodeString(s.AdminTOTPKey.Reveal())
+	if err != nil || len(key) != 32 {
+		return nil, errors.New("ADMIN_TOTP_KEY: must be base64 for 32 random bytes")
+	}
+
+	return key, nil
 }
 
 // MailEnabled says whether letters go to the mail provider: the project id and the key are both set. Development
