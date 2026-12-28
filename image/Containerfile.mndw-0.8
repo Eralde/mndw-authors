@@ -1,0 +1,108 @@
+# The build image for plugins of mndw level 0.8: the fetch, dependencies, build and check stages all run in it, one
+# fresh container per stage, with no network of their own (see image/README.md).
+#
+# Do not run `podman build` on this file by hand: image/build.sh checks every archive against image/toolchains.lock,
+# makes the build context this file expects (lock.sh, unpack.sh, toolchains.lock, archives/, check-cli/) and passes
+# BASE and ARCH. Without BASE the build stops at the first FROM.
+#
+# What needs the network while the image is built: apt (git, CA certificates) and the install of the check CLI from
+# its lockfile. The toolchains are not downloaded here; they are copied in, already checked.
+
+ARG BASE
+
+# --- Step 1: check the archives and unpack them. Nothing of this step but /opt reaches the image. ---------------------
+FROM ${BASE} AS unpack
+
+ARG ARCH
+
+# xz-utils reads the .tar.xz archives; this stage is thrown away.
+RUN apt-get update \
+    && apt-get install --no-install-recommends --yes xz-utils \
+    && rm -r -f /var/lib/apt/lists/*
+
+COPY lock.sh unpack.sh toolchains.lock /image/
+COPY archives/ /archives/
+
+RUN sh /image/unpack.sh /image/toolchains.lock "${ARCH}" /archives /opt
+
+# --- Step 2: the image. ----------------------------------------------------------------------------------------------
+FROM ${BASE}
+
+ARG ARCH
+
+LABEL org.opencontainers.image.title="mndw plugin build image" \
+      org.opencontainers.image.description="Toolchains for building and checking mndw plugins of level 0.8" \
+      org.mndw.level="0.8" \
+      org.mndw.arch="${ARCH}"
+
+# git (with its https helper) fetches the plugin's source; ca-certificates lets git and Go verify the hosts; Node
+# needs libstdc++. Debian's own signatures are what apt checks: the packages are not pinned by a checksum here (the
+# list of what was installed is kept in /opt/mndw/packages.txt).
+RUN apt-get update \
+    && apt-get install --no-install-recommends --yes ca-certificates git libstdc++6 \
+    && mkdir -p /opt/mndw \
+    && dpkg-query -W -f='${Package} ${Version}\n' | sort >/opt/mndw/packages.txt \
+    && rm -r -f /var/lib/apt/lists/* /var/cache/apt /var/log/apt /var/log/dpkg.log /var/log/alternatives.log
+
+COPY --from=unpack /opt/ /opt/
+
+ENV PATH=/opt/go/bin:/opt/node/bin:/opt/zig:/opt/nim/bin:/usr/local/bin:/usr/bin:/bin
+
+# pnpm 10 is a JavaScript package: a three-line launcher that names its entry file from its own package.json. The
+# flag is in the launcher, not only in the install command: a plugin whose packageManager field names another pnpm
+# would otherwise make every `pnpm run` and `pnpm exec` of the build stage try to download that pnpm, and neither an
+# environment variable nor the plugin's own settings file can be trusted to stop it.
+RUN bin=$(node -p "const b = require('/opt/pnpm/package.json').bin; typeof b === 'string' ? b : b.pnpm") \
+    && printf '#!/bin/sh\nexec /opt/node/bin/node /opt/pnpm/%s --config.manage-package-manager-versions=false "$@"\n' \
+        "${bin#./}" >/usr/local/bin/pnpm \
+    && chmod 755 /usr/local/bin/pnpm \
+    && pnpm --version
+
+# The check CLI: installed from its lockfile, no script of any package runs (esbuild's and @parcel/watcher's install
+# scripts only speed up or rebuild what works without them; image/README.md says how that was checked). Its own
+# launcher is not on PATH, so that it never stands in for the plugin's own locked CLI.
+COPY check-cli/ /opt/mndw-check/
+
+RUN cd /opt/mndw-check \
+    && HOME=/tmp pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile \
+        --config.manage-package-manager-versions=false --store-dir=/tmp/pnpm-store --package-import-method=copy \
+        --reporter=append-only \
+    && bin=$(node -p "const b = require('/opt/mndw-check/node_modules/@mndw/cli/package.json').bin; typeof b === 'string' ? b : b.mndw") \
+    && printf '#!/bin/sh\nexec /opt/node/bin/node /opt/mndw-check/node_modules/@mndw/cli/%s "$@"\n' "${bin#./}" \
+        >/opt/mndw-check/mndw \
+    && chmod 755 /opt/mndw-check/mndw \
+    && rm -r -f /tmp/pnpm-store /tmp/.cache /tmp/.local
+
+# Nothing here may change the image or reach out: no setuid or setgid file, no package manager, no download tool.
+# /var/lib/dpkg/status stays so that a scanner can still read the package list.
+RUN find / -xdev -type f \( -perm -4000 -o -perm -2000 \) -exec rm -f {} + \
+    && for tool in apt apt-get apt-cache apt-config apt-key apt-mark apt-cdrom dpkg dpkg-deb dpkg-query dpkg-split \
+        dpkg-divert dpkg-statoverride dpkg-trigger dpkg-realpath openssl curl wget ssh scp sftp; do \
+        for dir in /usr/bin /usr/sbin /bin /sbin; do rm -f "$dir/$tool"; done; \
+    done \
+    && rm -r -f /usr/lib/apt /var/lib/apt /var/cache/apt /etc/apt
+
+# User 1000 has an entry so that tools that look the user up find one; any other numeric user works too (HOME and
+# TMPDIR point into /work, which the builder mounts as the one writable folder).
+RUN echo 'builder:x:1000:1000:builder:/work/home:/bin/sh' >>/etc/passwd \
+    && echo 'builder:x:1000:' >>/etc/group \
+    && mkdir -m 1777 /work
+
+# Go never fetches a toolchain and never edits go.mod; Zig and Nim keep their caches in /work.
+ENV HOME=/work/home \
+    TMPDIR=/work/tmp \
+    GOENV=off \
+    GOTOOLCHAIN=local \
+    GOFLAGS=-mod=readonly \
+    GOCACHE=/work/gocache \
+    GOPATH=/work/gopath \
+    GOMODCACHE=/work/gomod \
+    ZIG_GLOBAL_CACHE_DIR=/work/zigcache \
+    XDG_CACHE_HOME=/work/cache
+
+USER 1000:1000
+WORKDIR /work
+
+# The builder names the command of each stage; the image has none of its own.
+ENTRYPOINT []
+CMD []

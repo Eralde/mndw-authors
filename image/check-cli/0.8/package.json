@@ -1,0 +1,10 @@
+{
+  "name": "mndw-check-cli",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Pins @mndw/cli for the check stage of the build image of level 0.8. Its lockfile is the pin.",
+  "license": "MIT",
+  "dependencies": {
+    "@mndw/cli": "0.8.1"
+  }
+}

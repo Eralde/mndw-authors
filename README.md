@@ -428,8 +428,8 @@ go run ./cmd/mndw-authors --dev --data-dir "$DATA_DIR" job show 1
 
 Tests that run real containers are behind a tag and fail, never skip, when the image is missing:
 `go test -tags podman ./internal/builder/` (image from `MNDW_TEST_IMAGE`, default the one `dev-image.sh` makes).
-The install test needs the build image and has its own tag: `MNDW_BUILD_IMAGE=<image> go test -tags buildimage -run
-TestBuildImageDependencies ./internal/builder/`.
+The build image is made by `image/build.sh` (see `image/README.md`). The install test needs it and has its own tag:
+`MNDW_BUILD_IMAGE=<image> go test -tags 'podman buildimage' -run TestBuildImageDependencies ./internal/builder/`.
 
 ## What it is not
 

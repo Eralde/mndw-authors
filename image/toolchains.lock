@@ -1,0 +1,47 @@
+# Everything the build image of mndw level 0.8 takes from outside, in one place. build.sh (on the host), the
+# Containerfile and its unpack step (while the image is built) and check-inside.sh (in the finished image) all read
+# this file; nothing else names a version, an address or a checksum.
+#
+# Fields are separated by blanks. A line that starts with # is a comment; there are no comments after a field.
+#
+#   level   <level>                     the mndw level of the image; the check CLI's major.minor must equal it
+#   base    <name> <reference>          the base image, by the digest of its index (every architecture in one pin)
+#   archive <name> <version> <arch> <checksum> <size> <url>
+#                                       <arch> is amd64, arm64 or all (one file for both); <checksum> is
+#                                       sha256:<64 hex> or sha512:<128 hex>; <size> is bytes or - when not known
+#   npm     <package> <version> <integrity>
+#                                       the npm integrity the lockfile of image/check-cli/<level> must hold
+#
+# Nothing here is read from a registry or a download page at build time. A line is changed by hand after the new
+# file has been read from its maker's own page.
+
+level 0.8
+
+# debian:trixie-slim. Per platform the image manifests are
+#   arm64 sha256:ce37a7687975666b0c8a9df65d81d466f03c8bc7296f4e1d36ecc5e4a592e0e7
+#   amd64 sha256:110eb7328fd5fe79e6ffe98b9049db1d444f645f6978f5b3575aefdf998d4dea
+base debian-trixie-slim docker.io/library/debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+# Node 22, the line @mndw/cli 0.8.1 asks for (engines >= 22). From nodejs.org/dist.
+archive node 22.24.0 arm64 sha256:2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152 - https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-arm64.tar.xz
+archive node 22.24.0 amd64 sha256:d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2 - https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-x64.tar.xz
+
+# Go 1.26: the go line of every 0.8 template and example, and at least 1.26.2 (the CLI's own rule for mips).
+archive go 1.26.12 arm64 sha256:f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428 64002990 https://go.dev/dl/go1.26.12.linux-arm64.tar.gz
+archive go 1.26.12 amd64 sha256:625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f 67114759 https://go.dev/dl/go1.26.12.linux-amd64.tar.gz
+
+# Zig 0.17.1, the only release @mndw/cli 0.8.1 builds C, C++ and Nim backends with (ZIG_VERSION).
+archive zig 0.17.1 arm64 sha256:a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795 52977364 https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz
+archive zig 0.17.1 amd64 sha256:3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a 57411036 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz
+
+# Nim 2.4.2, the only release @mndw/cli 0.8.1 accepts (NIM_VERSION).
+archive nim 2.4.2 arm64 sha256:58e86d84e679d003ec04320b2411cd10aefd942132f9eaf6c583012b22be3595 25504280 https://nim-lang.org/download/nim-2.4.2-linux_arm64.tar.xz
+archive nim 2.4.2 amd64 sha256:0ee5b16e81852a956d4fddb4aa44b5958c645c992132fa43be45f489573ee325 27091140 https://nim-lang.org/download/nim-2.4.2-linux_x64.tar.xz
+
+# pnpm 10: one JavaScript tarball for both architectures. The npm integrity of this file is
+#   sha512-0/VP2B0ZRYbSINWus5ieYnqjzQrYomFiuuKkpuCkF41emQVtjTP2MDSwYz2pQsf1n4Q7q6Nxapg3qCbJqqAeSg==
+# and the hex below is the same number.
+archive pnpm 10.34.10 all sha512:d3f54fd81d194586d220d5aeb3989e627aa3cd0ad8a26162bae2a4a6e0a4178d5e99056d8d33f63034b0633da942c7f59f843baba3716a9837a826c9aaa01e4a - https://registry.npmjs.org/pnpm/-/pnpm-10.34.10.tgz
+
+# The check CLI, installed from image/check-cli/0.8/pnpm-lock.yaml.
+npm @mndw/cli 0.8.1 sha512-Kd/lslTjIAUvGwxtvQM1Slv8Sze/9iVzfu7cKevgtHtq1yXNzgEln4+Vo70vP5plPrjTDsHpMSoTfk8zBoajTw==

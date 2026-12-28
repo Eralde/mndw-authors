@@ -152,6 +152,15 @@ check_shellcheck() {
 	shellcheck $files
 }
 
+# The scripts that make the build image: they parse, and their tests (local files and stubs, no network, no podman) pass.
+check_image() {
+	for script in image/*.sh; do
+		sh -n "$script" || return 1
+	done
+
+	sh image/test.sh
+}
+
 step "go build" check_build
 step "go vet" check_vet
 step "go test" check_test
@@ -160,6 +169,7 @@ step "format (gofmt, go-blanklr)" check_format
 step "go mod verify" check_mod_verify
 step "go mod tidy" check_mod_tidy
 step "shellcheck" check_shellcheck
+step "image scripts" check_image
 
 echo
 if [ -n "$skipped" ]; then
