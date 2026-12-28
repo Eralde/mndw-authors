@@ -100,3 +100,38 @@ func parseSecrets(data []byte) (map[string]string, error) {
 
 	return values, nil
 }
+
+// LoadBuilderToken reads the worker token for the builder program from its own secrets file (mode 0600). That file
+// holds the token and nothing else: the builder runs as another user and must not be handed the service's secrets,
+// so any other key is an error.
+func LoadBuilderToken(path string) (Secret, error) {
+	data, mode, err := readFile(path)
+	if err != nil {
+		return Secret{}, fmt.Errorf("secrets file: %w", err)
+	}
+
+	if mode.Perm()&0o077 != 0 {
+		return Secret{}, fmt.Errorf("secrets file %s: mode %04o lets other users read it; run chmod 600", path, mode.Perm())
+	}
+
+	values, err := parseSecrets(data)
+	if err != nil {
+		return Secret{}, fmt.Errorf("secrets file %s: %w", path, err)
+	}
+
+	token, ok := values[secretBuilderToken]
+
+	if !ok || len(values) != 1 {
+		return Secret{}, fmt.Errorf("secrets file %s: it must hold %s and nothing else", path, secretBuilderToken)
+	}
+
+	if len(token) < MinBuilderTokenLength {
+		return Secret{}, fmt.Errorf("%s: must be at least %d characters", secretBuilderToken, MinBuilderTokenLength)
+	}
+
+	if token == DevBuilderToken {
+		return Secret{}, fmt.Errorf("%s: this is the published development token; make a token of your own", secretBuilderToken)
+	}
+
+	return NewSecret(token), nil
+}

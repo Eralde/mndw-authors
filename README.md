@@ -348,7 +348,7 @@ it), the project id and the IP address of the server. By its published privacy p
 
 A build job takes a repository address, a tag and an optional folder, and ends with the commit the tag pointed at, a
 snapshot of that commit's sources and, when there is an earlier approved snapshot, a difference to it. The service keeps
-the queue and the files; it never reads a repository itself; a separate builder program will.
+the queue and the files; it never reads a repository itself. A second program, the builder, does that (below).
 
 - **Queue.** A job is `queued`, `running`, `succeeded` or `failed`; the last two are final and nothing changes them
   later. A builder takes a job with a lease (90 seconds, renewed by every progress call). A lease that runs out puts
@@ -375,11 +375,59 @@ the queue and the files; it never reads a repository itself; a separate builder 
   stage only, looks the name up itself, refuses every loopback, private, link-local, shared (CGNAT), multicast,
   unspecified, documentation and special address (also inside IPv4-in-IPv6 forms and the server's own addresses), and
   connects to the address it checked, not to the name. `internal/builder/egress/policy_test.go` has the table of ranges.
-- **Development.** With `--dev` the service takes `file://` sources and uses a fixed, public worker token, so a builder can be tried on a local repository; a server without `--dev` refuses that token in its secrets file. `--dev` is a command-line flag only: no setting, secret, job or socket
+- **Development.** With `--dev` the service takes `file://` sources and uses a fixed, public worker token, so the two
+  programs can be tried on a local repository; a server without `--dev` refuses that token in its secrets file. `--dev` is a command-line flag only: no setting, secret, job or socket
   call turns it on, and a server without it refuses `file://` addresses at the queue and in the builder.
 
 Settings: `jobs_socket`, `jobs_socket_group` (config file); `BUILDER_TOKEN` (secrets file). Without a token the socket
 is not opened and no job runs.
+
+### The builder
+
+`mndw-authors-builder` runs as its own Unix user. It asks the service for a job and runs four stages, each in a new
+rootless podman container made from one image that is never pulled:
+
+1. **resolve** reads the tag with `git ls-remote` and prints the commit (40 hex digits). The commit is recorded at the
+   service before anything is fetched. A missing tag is `tag-not-found`; a tag that leads to a tag, a tree or a file is
+   `tag-not-commit`.
+2. **fetch** fetches that one commit (depth 1, the exact `refs/tags/<tag>` name, so a branch with the tag's name is never
+   used), reads the tag again (`tag-moved` if it changed), and writes `git archive` as a tar. The repository's own
+   attributes are switched off (`export-ignore`, `export-subst`, line-ending and filter settings do nothing), so the tar
+   holds the bytes of the commit. Git runs with no system or user configuration, no hooks, no submodules, no LFS, no
+   credentials, no terminal prompt, only the https protocol, and `--` before every address and name.
+3. **dependencies** installs with `pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile` and
+   `go mod download`. The two flags are what stop the author's scripts and `.pnpmfile.cjs`; the environment alone does
+   not (tried with pnpm 10.34.10, 11.29.1 and 12.23.0: with only `npm_config_ignore_scripts=true`, versions 11 and 12
+   ran a script and a pnpmfile; with the flags nothing ran in any of the three). Which host pnpm asks is stopped by the
+   proxy, not by a setting: in pnpm 10.34.10 a `registries.default` in the project's `pnpm-workspace.yaml` beats even
+   `--registry`. For Go the environment holds (`GOENV=off`, `GOWORK=off`, `GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly`,
+   fixed module proxy and checksum database). No `pnpm-lock.yaml` is `lockfile-missing`; Go requirements without `go.sum` is
+   `go-sum-missing`. This stage needs the build image (pnpm and Go); the stages before it need only Git and a few
+   standard tools.
+4. **diff** compares the earlier snapshot with the new one with `git diff --no-index` outside any repository, with no
+   attributes, no external program and no text conversion. Lockfiles (`pnpm-lock.yaml`, `go.mod`, `go.sum`) go into a
+   difference of their own. Both are cut at their caps, and a cut is marked, so a cut difference never reads as "no
+   change". Control characters, bad UTF-8 and lines over 8 KiB are cleaned or cut.
+
+A stage that reaches the network (resolve and fetch of an https source, and dependencies) runs the builder's own program
+inside the container as a small relay to the proxy socket, so build the builder with `CGO_ENABLED=0`.
+
+The host never unpacks an author's archive; every unpacking happens inside a container. What the builder keeps of a
+job (the snapshot, the installed dependencies for the later build stage) is in `--work-dir`, removed when the job ends.
+
+```sh
+sh scripts/dev-image.sh                      # a small local image with git and busybox, built with no network
+go run ./cmd/mndw-authors --dev --data-dir "$DATA_DIR" &
+go run ./cmd/mndw-authors --dev --data-dir "$DATA_DIR" job enqueue file:///path/to/repo v1 plugin
+go run ./cmd/mndw-authors-builder --dev --socket "$DATA_DIR/jobs.sock" --work-dir "$WORK_DIR" \
+  --image localhost/mndw-dev-fetch:1 --once
+go run ./cmd/mndw-authors --dev --data-dir "$DATA_DIR" job show 1
+```
+
+Tests that run real containers are behind a tag and fail, never skip, when the image is missing:
+`go test -tags podman ./internal/builder/` (image from `MNDW_TEST_IMAGE`, default the one `dev-image.sh` makes).
+The install test needs the build image and has its own tag: `MNDW_BUILD_IMAGE=<image> go test -tags buildimage -run
+TestBuildImageDependencies ./internal/builder/`.
 
 ## What it is not
 

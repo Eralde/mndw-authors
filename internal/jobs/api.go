@@ -600,3 +600,13 @@ func (a *API) receiveText(part io.Reader, limit int64, temps *[]string) (*Upload
 
 	return &Upload{TempPath: f.Name(), Size: n, SHA256: hex.EncodeToString(digest.Sum(nil))}, nil
 }
+
+// Limits is the caps a builder was given with a job, in the service's own type.
+func (l WireLimits) Limits() Limits {
+	return Limits{
+		Snapshot:   snapshot.Limits{MaxEntries: l.SnapshotEntries, MaxBytes: l.SnapshotBytes},
+		PatchBytes: l.PatchBytes,
+		LockBytes:  l.LockBytes,
+		LogBytes:   l.LogBytes,
+	}
+}

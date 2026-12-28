@@ -146,7 +146,7 @@ check_shellcheck() {
 		skip_missing_tool "shellcheck is not installed"
 		return $?
 	fi
-	files=$(find scripts image deploy -name '*.sh' 2>/dev/null)
+	files=$(find scripts image deploy internal -name '*.sh' 2>/dev/null)
 	# the names are plain and the list is never empty here: scripts/ holds this file
 	# shellcheck disable=SC2086
 	shellcheck $files

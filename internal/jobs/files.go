@@ -103,3 +103,9 @@ func cutAtRune(text string, limit int64) string {
 
 	return text[:cut]
 }
+
+// CleanText is the cleaning of a log, for the builder and for the difference files: what comes out is safe to show in a
+// page, a terminal and an editor.
+func CleanText(text string) string {
+	return cleanLog(text)
+}
