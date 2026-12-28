@@ -21,6 +21,7 @@ import (
 	"github.com/eralde/mndw-authors/internal/config"
 	"github.com/eralde/mndw-authors/internal/i18n"
 	"github.com/eralde/mndw-authors/internal/mail"
+	"github.com/eralde/mndw-authors/internal/plugins"
 	"github.com/eralde/mndw-authors/internal/store"
 	"github.com/eralde/mndw-authors/internal/web"
 )
@@ -160,6 +161,13 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 
 	accountService.Register(site)
 
+	pluginService, err := plugins.New(pluginOptions(settings, db, logger))
+	if err != nil {
+		return err
+	}
+
+	pluginService.Register(site)
+
 	ln, err := net.Listen("tcp", settings.Listen)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
@@ -232,4 +240,14 @@ func prepareSender(settings config.Settings, dataDir string, logger *slog.Logger
 	logger.Info("letters are written to files", "dir", outbox.Dir())
 
 	return outbox, nil
+}
+
+// pluginOptions is what the plugin pages take from the settings.
+func pluginOptions(settings config.Settings, db *store.Store, logger *slog.Logger) plugins.Options {
+	return plugins.Options{
+		Store:               db,
+		Clock:               clock.System{},
+		Logger:              logger,
+		ReservedPluginNames: settings.ReservedPluginNames,
+	}
 }

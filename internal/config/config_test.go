@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -74,6 +75,29 @@ func TestLoadOrder(t *testing.T) {
 
 	if got, keyErr := s.AdminTOTPKeyBytes(); keyErr != nil || string(got) != "0123456789abcdef0123456789abcdef" {
 		t.Errorf("the secrets file must provide the authenticator encryption key: %v", keyErr)
+	}
+}
+
+func TestReservedPluginNamesAreTheDefaultsAndTheConfigNames(t *testing.T) {
+	defaults, err := Load([]string{"--dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(defaults.ReservedPluginNames) == 0 || defaults.ReservedPluginNames[0] != "admin" {
+		t.Fatalf("default reserved plugin names are missing: %v", defaults.ReservedPluginNames)
+	}
+
+	path := writeFile(t, "reserved.json", `{"reserved_plugin_names": ["private-name", "team-tools"]}`, 0o644)
+	configured, err := Load([]string{"--dev", "--config", path})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := append(append([]string(nil), defaults.ReservedPluginNames...), "private-name", "team-tools")
+
+	if !slices.Equal(configured.ReservedPluginNames, want) {
+		t.Fatalf("config reserved names are added to the defaults: %v, want %v", configured.ReservedPluginNames, want)
 	}
 }
 

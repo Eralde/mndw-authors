@@ -1,5 +1,7 @@
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
+github.com/eralde/mndw/daemon/contracts-go v0.0.0-20261228081010-5c00edc5149e h1:Zzp30SbTyEDncI1SiizF9sQ1KzOqhXNRkeeJhbDvmo8=
+github.com/eralde/mndw/daemon/contracts-go v0.0.0-20261228081010-5c00edc5149e/go.mod h1:26uH16FTnpZ6UagoY09zjv6DJJV2W354/9GxtWKIx6o=
 github.com/eralde/mndw/tooling/go-blanklr v0.0.0-20261227091530-d62c68581fb7 h1:w8dWsTCo8rmUDlx6jNTysm/uo2OiIRwK/L2jYKBfErE=
 github.com/eralde/mndw/tooling/go-blanklr v0.0.0-20261227091530-d62c68581fb7/go.mod h1:zJIfvZwhzr5qOTy7q+wdoxvl43rxqX9FWmemMW98Hvg=
 github.com/google/pprof v0.0.0-20261016150608-1facf8f91b50 h1:PlNWJRxu5APSV0pWqfIsZ0qt9OOGHSWfZQ4zvx+WgWs=

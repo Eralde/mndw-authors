@@ -809,11 +809,12 @@ func accountExportSchemaIssues(t *testing.T, env *webtest.Env) []string {
 	known := map[string]map[string]bool{}
 
 	for table, value := range map[string]any{
-		"accounts":       exportedAccount{},
-		"sessions":       exportedSession{},
-		"signup_links":   exportedSignupLink{},
-		"reset_links":    exportedResetLink{},
-		"request_limits": exportedRequestLimit{},
+		"accounts":             exportedAccount{},
+		"sessions":             exportedSession{},
+		"signup_links":         exportedSignupLink{},
+		"reset_links":          exportedResetLink{},
+		"request_limits":       exportedRequestLimit{},
+		"plugin_registrations": exportedPluginRegistration{},
 	} {
 		known[table] = structDBFields(value)
 	}
@@ -1333,6 +1334,95 @@ func TestExportHandlesDeletedPublicAccount(t *testing.T) {
 	_, data, err := service.management.ExportAccount(t.Context(), "gone-person")
 	if err != nil || !bytes.Contains(data, []byte("gone-person")) {
 		t.Fatalf("public deleted row remains exportable by author id: %v %s", err, data)
+	}
+}
+
+func TestAccountDeleteReleasesUnapprovedNamesAndKeepsApprovedNames(t *testing.T) {
+	env, service := newEnv(t, testOptions{})
+
+	newAuthor(t, env, "plugin-owner@example.org", "Plugin Owner", "plugin-owner")
+	newAuthor(t, env, "other-owner@example.org", "Other Owner", "other-owner")
+
+	accountID := int64(queryCount(t, env, "SELECT id FROM accounts WHERE author_id = ?", "plugin-owner"))
+	otherID := int64(queryCount(t, env, "SELECT id FROM accounts WHERE author_id = ?", "other-owner"))
+	now := env.Clock.Now().UnixMicro()
+
+	for _, registration := range []struct {
+		owner      int64
+		name       string
+		approvedAt any
+	}{
+		{owner: accountID, name: "new-widget"},
+		{owner: accountID, name: "kept-widget", approvedAt: now},
+		{owner: otherID, name: "other-widget"},
+	} {
+		if _, err := env.Store.DB().Exec(
+			`INSERT INTO plugin_registrations (account_id, name, name_fold, source_url, folder, license, created_at, updated_at, approved_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			registration.owner,
+			registration.name,
+			registration.name,
+			"https://example.org/repository.git",
+			"",
+			"MIT",
+			now,
+			now,
+			registration.approvedAt,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, before, err := service.management.ExportAccount(t.Context(), "plugin-owner"); err != nil || !bytes.Contains(before, []byte("new-widget")) ||
+		bytes.Contains(before, []byte("other-widget")) {
+		t.Fatalf("export shows this account's registrations only: %v %s", err, before)
+	}
+
+	if _, err := service.management.DeleteAccount(t.Context(), "plugin-owner"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := queryCount(t, env, "SELECT COUNT(*) FROM plugin_registrations WHERE account_id = ?", otherID); got != 1 {
+		t.Errorf("deleting an account leaves other accounts' registrations alone, got %d rows", got)
+	}
+
+	if got := queryCount(t, env, "SELECT COUNT(*) FROM plugin_registrations WHERE account_id = ? AND name = ?", accountID, "new-widget"); got != 0 {
+		t.Errorf("deleting an account releases its unapproved name, got %d rows", got)
+	}
+
+	if got := queryCount(t, env, "SELECT COUNT(*) FROM plugin_registrations WHERE account_id = ? AND name = ?", accountID, "kept-widget"); got != 1 {
+		t.Errorf("an approved name stays reserved after account deletion, got %d rows", got)
+	}
+
+	_, data, err := service.management.ExportAccount(t.Context(), "plugin-owner")
+	if err != nil || !bytes.Contains(data, []byte("kept-widget")) || bytes.Contains(data, []byte("new-widget")) {
+		t.Fatalf("export shows retained approved registration only: %v %s", err, data)
+	}
+}
+
+func TestBlockingAccountKeepsItsPluginName(t *testing.T) {
+	env, service := newEnv(t, testOptions{})
+
+	newAuthor(t, env, "blocked-plugin@example.org", "Blocked Plugin", "blocked-plugin")
+
+	accountID := int64(queryCount(t, env, "SELECT id FROM accounts WHERE author_id = ?", "blocked-plugin"))
+
+	if _, err := env.Store.DB().Exec(
+		`INSERT INTO plugin_registrations (account_id, name, name_fold, source_url, folder, license, created_at, updated_at)
+		VALUES (?, 'blocked-widget', 'blocked-widget', 'https://example.org/repository', '', 'MIT', ?, ?)`,
+		accountID,
+		env.Clock.Now().UnixMicro(),
+		env.Clock.Now().UnixMicro(),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := service.management.BlockAccount(t.Context(), "blocked-plugin"); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := queryCount(t, env, "SELECT COUNT(*) FROM plugin_registrations WHERE account_id = ?", accountID); got != 1 {
+		t.Fatalf("blocking preserves the registration for an unblocked account, got %d rows", got)
 	}
 }
 

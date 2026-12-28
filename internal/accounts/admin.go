@@ -437,6 +437,14 @@ func (m *Management) DeleteAccount(ctx context.Context, target string) (int64, e
 		}
 	}
 
+	if _, err = tx.ExecContext(
+		ctx,
+		"DELETE FROM plugin_registrations WHERE account_id = ? AND approved_at IS NULL",
+		account.id,
+	); err != nil {
+		return account.id, fmt.Errorf("remove unapproved plugin registrations: %w", err)
+	}
+
 	predicate, args, err := accountLimitPredicate(account.emailKey, rules)
 	if err != nil {
 		return account.id, err
@@ -464,12 +472,13 @@ func (m *Management) DeleteAccount(ctx context.Context, target string) (int64, e
 }
 
 type accountExport struct {
-	Account       exportedAccount        `json:"account"`
-	Sessions      []exportedSession      `json:"sessions"`
-	SignupLinks   []exportedSignupLink   `json:"signup_links"`
-	ResetLinks    []exportedResetLink    `json:"reset_links"`
-	RequestLimits []exportedRequestLimit `json:"request_limits"`
-	Omitted       []omittedExportField   `json:"omitted_fields"`
+	Account             exportedAccount              `json:"account"`
+	Sessions            []exportedSession            `json:"sessions"`
+	SignupLinks         []exportedSignupLink         `json:"signup_links"`
+	ResetLinks          []exportedResetLink          `json:"reset_links"`
+	RequestLimits       []exportedRequestLimit       `json:"request_limits"`
+	PluginRegistrations []exportedPluginRegistration `json:"plugin_registrations"`
+	Omitted             []omittedExportField         `json:"omitted_fields"`
 }
 
 type exportedAccount struct {
@@ -510,6 +519,17 @@ type exportedRequestLimit struct {
 	Logged     bool   `json:"refusal_logged" db:"logged"`
 }
 
+type exportedPluginRegistration struct {
+	ID         int64  `json:"id" db:"id"`
+	Name       string `json:"name" db:"name"`
+	SourceURL  string `json:"source_url" db:"source_url"`
+	Folder     string `json:"folder" db:"folder"`
+	License    string `json:"license" db:"license"`
+	CreatedAt  int64  `json:"created_at_unix_microseconds" db:"created_at"`
+	UpdatedAt  int64  `json:"updated_at_unix_microseconds" db:"updated_at"`
+	ApprovedAt *int64 `json:"approved_at_unix_microseconds,omitempty" db:"approved_at"`
+}
+
 type omittedExportField struct {
 	Table  string `json:"table"`
 	Field  string `json:"field"`
@@ -528,6 +548,8 @@ var baseAccountExportOmissions = []omittedExportField{
 	{"signup_links", "email_key", "the account section already contains the normalized address"},
 	{"reset_links", "token_hash", "password-reset link credential is stored only as a hash"},
 	{"reset_links", "account_id", "the link is already included under this account"},
+	{"plugin_registrations", "account_id", "the registration is already included under this account"},
+	{"plugin_registrations", "name_fold", "the folded name is derived from the plugin name"},
 	{"schema_migrations", "version", "schema history is service metadata, not account data"},
 	{"schema_migrations", "name", "schema history is service metadata, not account data"},
 }
@@ -595,12 +617,13 @@ func (m *Management) ExportAccount(ctx context.Context, target string) (int64, [
 	}
 
 	export := accountExport{
-		Account:       record,
-		Sessions:      []exportedSession{},
-		SignupLinks:   []exportedSignupLink{},
-		ResetLinks:    []exportedResetLink{},
-		RequestLimits: []exportedRequestLimit{},
-		Omitted:       accountExportOmissions(),
+		Account:             record,
+		Sessions:            []exportedSession{},
+		SignupLinks:         []exportedSignupLink{},
+		ResetLinks:          []exportedResetLink{},
+		RequestLimits:       []exportedRequestLimit{},
+		PluginRegistrations: []exportedPluginRegistration{},
+		Omitted:             accountExportOmissions(),
 	}
 
 	if err = m.appendExportSessions(ctx, account.id, &export); err != nil {
@@ -612,6 +635,10 @@ func (m *Management) ExportAccount(ctx context.Context, target string) (int64, [
 	}
 
 	if err = m.appendExportLimits(ctx, account, &export); err != nil {
+		return account.id, nil, err
+	}
+
+	if err = m.appendExportPluginRegistrations(ctx, account.id, &export); err != nil {
 		return account.id, nil, err
 	}
 
@@ -753,6 +780,50 @@ func (m *Management) appendExportLimits(ctx context.Context, account managedAcco
 
 	if err = rows.Err(); err != nil {
 		return fmt.Errorf("read account limits for export: %w", err)
+	}
+
+	return nil
+}
+
+func (m *Management) appendExportPluginRegistrations(ctx context.Context, accountID int64, export *accountExport) error {
+	rows, err := m.db.DB().QueryContext(
+		ctx,
+		`SELECT id, name, source_url, folder, license, created_at, updated_at, approved_at
+		FROM plugin_registrations WHERE account_id = ? ORDER BY id`,
+		accountID,
+	)
+	if err != nil {
+		return fmt.Errorf("read plugin registrations for export: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var plugin exportedPluginRegistration
+		var approvedAt sql.NullInt64
+
+		if err = rows.Scan(
+			&plugin.ID,
+			&plugin.Name,
+			&plugin.SourceURL,
+			&plugin.Folder,
+			&plugin.License,
+			&plugin.CreatedAt,
+			&plugin.UpdatedAt,
+			&approvedAt,
+		); err != nil {
+			return fmt.Errorf("read plugin registrations for export: %w", err)
+		}
+
+		if approvedAt.Valid {
+			plugin.ApprovedAt = &approvedAt.Int64
+		}
+
+		export.PluginRegistrations = append(export.PluginRegistrations, plugin)
+	}
+
+	if err = rows.Err(); err != nil {
+		return fmt.Errorf("read plugin registrations for export: %w", err)
 	}
 
 	return nil

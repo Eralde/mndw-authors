@@ -1,0 +1,42 @@
+{{define "content"}}<h1>{{.Title}}</h1>
+{{if .Data.MessageKey}}<p class="notice" role="alert">{{.T .Data.MessageKey}}</p>{{end}}
+<dl>
+<dt>{{.T "plugins.name"}}</dt><dd>{{.Data.Plugin.Name}}</dd>
+<dt>{{.T "plugins.source"}}</dt><dd>{{.Data.Plugin.SourceURL}}{{if .Data.Plugin.SourceLink}} <a href="{{.Data.Plugin.SourceLink}}" rel="noopener noreferrer nofollow">{{.T "plugins.open_source"}}</a>{{end}}</dd>
+<dt>{{.T "plugins.folder"}}</dt><dd>{{if .Data.Plugin.Folder}}{{.Data.Plugin.Folder}}{{else}}{{.T "plugins.root_folder"}}{{end}}</dd>
+<dt>{{.T "plugins.license"}}</dt><dd>{{.Data.Plugin.License}}</dd>
+</dl>
+{{if .Data.Plugin.ApprovedAt}}
+<p class="notice">{{.T "plugins.approved"}}</p>
+{{else}}
+<p class="notice">{{.T "plugins.hold_until" .Data.Plugin.HoldExpiresLabel}}</p>
+{{end}}
+<h2>{{.T "plugins.edit_title"}}</h2>
+<form method="post" action="/plugins/{{.Data.ID}}" class="stacked">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<label for="plugin-source">{{.T "plugins.source"}}</label>
+<input id="plugin-source" name="source_url" type="url" value="{{.Data.SourceURL}}" maxlength="2048" required autocomplete="url" aria-describedby="plugin-source-help{{if .Data.SourceErrorKey}} plugin-source-error{{end}}" {{if .Data.SourceErrorKey}}aria-invalid="true"{{end}}>
+<p id="plugin-source-help" class="field-help">{{.T "plugins.source_rule"}}</p>
+{{if .Data.SourceErrorKey}}<p id="plugin-source-error" class="field-error" role="alert">{{.T .Data.SourceErrorKey}}</p>{{end}}
+<label for="plugin-folder">{{.T "plugins.folder"}}</label>
+<input id="plugin-folder" name="folder" type="text" value="{{.Data.Folder}}" maxlength="1024" aria-describedby="plugin-folder-help{{if .Data.FolderErrorKey}} plugin-folder-error{{end}}" {{if .Data.FolderErrorKey}}aria-invalid="true"{{end}}>
+<p id="plugin-folder-help" class="field-help">{{.T "plugins.folder_rule"}}</p>
+{{if .Data.FolderErrorKey}}<p id="plugin-folder-error" class="field-error" role="alert">{{.T .Data.FolderErrorKey}}</p>{{end}}
+<label for="plugin-license">{{.T "plugins.license"}}</label>
+<select id="plugin-license" name="license" required aria-describedby="plugin-license-help{{if .Data.LicenseErrorKey}} plugin-license-error{{end}}" {{if .Data.LicenseErrorKey}}aria-invalid="true"{{end}}>
+<option value="">{{.T "plugins.choose_license"}}</option>
+{{range .Data.Licenses}}<option value="{{.}}"{{if eq . $.Data.License}} selected{{end}}>{{.}}</option>
+{{end}}</select>
+<p id="plugin-license-help" class="field-help">{{.T "plugins.license_rule"}}</p>
+{{if .Data.LicenseErrorKey}}<p id="plugin-license-error" class="field-error" role="alert">{{.T .Data.LicenseErrorKey}}</p>{{end}}
+<button type="submit">{{.T "plugins.save"}}</button>
+</form>
+{{if not .Data.Plugin.ApprovedAt}}
+<form method="post" action="/plugins/{{.Data.ID}}/release">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<p>{{.T "plugins.release_note"}}</p>
+<button type="submit">{{.T "plugins.release"}}</button>
+</form>
+{{end}}
+<p><a href="/plugins">{{.T "plugins.back"}}</a></p>
+{{end}}

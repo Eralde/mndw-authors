@@ -8,8 +8,8 @@
 //     the process list, and the config file may be copied around or shown in a bug report;
 //  4. flags, which override the config file for the settings that have one.
 //
-// Config file keys: listen, base_url, data_dir, outbox_dir, mail_from, mail_project_id, signup_open. Secrets file keys:
-// MAIL_API_KEY and ADMIN_TOTP_KEY.
+// Config file keys: listen, base_url, data_dir, outbox_dir, mail_from, mail_project_id, signup_open,
+// reserved_plugin_names. Secrets file keys: MAIL_API_KEY and ADMIN_TOTP_KEY.
 // Flags: see Usage. The shutdown time and the request body cap are constants of the program, not settings.
 //
 // Development settings (a temporary database, letters written to a folder, plain http) need --dev, and --dev
@@ -46,6 +46,8 @@ const (
 	secretAdminTOTPKey = "ADMIN_TOTP_KEY"
 )
 
+var defaultReservedPluginNames = []string{"admin", "api", "mndw", "plugins", "system"}
+
 // Settings is everything the service needs to start.
 type Settings struct {
 	// Dev turns on the development settings. It is set by the --dev flag only.
@@ -68,17 +70,21 @@ type Settings struct {
 	AdminTOTPKey Secret
 	// SignupOpen allows new account requests. Development mode turns it on by default.
 	SignupOpen bool
+	// ReservedPluginNames are names authors cannot register, including look-alike spellings: the built-in defaults
+	// followed by the names of the config file.
+	ReservedPluginNames []string
 }
 
 // fileSettings is the config file. A pointer tells "not in the file" from a zero value.
 type fileSettings struct {
-	Listen        *string `json:"listen"`
-	BaseURL       *string `json:"base_url"`
-	DataDir       *string `json:"data_dir"`
-	OutboxDir     *string `json:"outbox_dir"`
-	MailFrom      *string `json:"mail_from"`
-	MailProjectID *string `json:"mail_project_id"`
-	SignupOpen    *bool   `json:"signup_open"`
+	Listen              *string   `json:"listen"`
+	BaseURL             *string   `json:"base_url"`
+	DataDir             *string   `json:"data_dir"`
+	OutboxDir           *string   `json:"outbox_dir"`
+	MailFrom            *string   `json:"mail_from"`
+	MailProjectID       *string   `json:"mail_project_id"`
+	SignupOpen          *bool     `json:"signup_open"`
+	ReservedPluginNames *[]string `json:"reserved_plugin_names"`
 }
 
 // newFlagSet builds the flag set for both Load and Usage.
@@ -133,7 +139,8 @@ func Load(args []string) (Settings, error) {
 	})
 
 	s := Settings{
-		Listen: DefaultListen,
+		Listen:              DefaultListen,
+		ReservedPluginNames: append([]string(nil), defaultReservedPluginNames...),
 	}
 	signupInFile := false
 
@@ -202,6 +209,11 @@ func applyConfigFile(s *Settings, path string) (bool, error) {
 	setString(&s.OutboxDir, f.OutboxDir)
 	setString(&s.MailFrom, f.MailFrom)
 	setString(&s.MailProjectID, f.MailProjectID)
+
+	if f.ReservedPluginNames != nil {
+		// Added to the defaults: a list of one private name must not unprotect "mndw" and "admin".
+		s.ReservedPluginNames = append(s.ReservedPluginNames, (*f.ReservedPluginNames)...)
+	}
 
 	if f.SignupOpen == nil {
 		return false, nil

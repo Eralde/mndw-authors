@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -136,11 +137,16 @@ func TestShippedMigrationsAreValid(t *testing.T) {
 	}
 }
 
-func TestExistingAccountsSurviveAdminAuthenticationMigration(t *testing.T) {
+func TestExistingAccountsSurvivePluginRegistrationMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "authors.db")
 	oldFiles := make(map[string]string)
 
-	for _, name := range []string{"0001_accounts.sql", "0002_request_limits.sql", "0003_reset_links.sql"} {
+	for _, name := range []string{
+		"0001_accounts.sql",
+		"0002_request_limits.sql",
+		"0003_reset_links.sql",
+		"0004_admin_authentication.sql",
+	} {
 		data, err := fs.ReadFile(migrationFiles, "migrations/"+name)
 		if err != nil {
 			t.Fatal(err)
@@ -190,8 +196,48 @@ func TestExistingAccountsSurviveAdminAuthenticationMigration(t *testing.T) {
 		t.Fatalf("existing account changed during migration: %q %q %d %d", name, address, admin, blocked)
 	}
 
-	if version, err := schemaVersion(context.Background(), current.DB()); err != nil || version != 4 {
-		t.Fatalf("want schema version 4, got %d (%v)", version, err)
+	if version, err := schemaVersion(context.Background(), current.DB()); err != nil || version != 5 {
+		t.Fatalf("want schema version 5, got %d (%v)", version, err)
+	}
+
+	if count(t, current, "SELECT COUNT(*) FROM plugin_registrations") != 0 {
+		t.Fatal("the plugin registration migration must start with no registrations")
+	}
+
+	insert := func(name, fold, source, folder, license string, approvedAt any) error {
+		_, err := current.DB().Exec(
+			`INSERT INTO plugin_registrations (account_id, name, name_fold, source_url, folder, license, created_at, updated_at, approved_at)
+			VALUES (1, ?, ?, ?, ?, ?, 100, 100, ?)`,
+			name, fold, source, folder, license, approvedAt,
+		)
+
+		return err
+	}
+
+	for _, refused := range []struct {
+		why                       string
+		name, source, folder, lic string
+		approvedAt                any
+	}{
+		{why: "empty name", name: "", source: "https://a.example.org", lic: "MIT"},
+		{why: "name over 64", name: strings.Repeat("a", 65), source: "https://a.example.org", lic: "MIT"},
+		{why: "empty source", name: "a", source: "", lic: "MIT"},
+		{why: "source over 2048", name: "a", source: strings.Repeat("a", 2049), lic: "MIT"},
+		{why: "folder over 1024", name: "a", source: "https://a.example.org", folder: strings.Repeat("a", 1025), lic: "MIT"},
+		{why: "empty license", name: "a", source: "https://a.example.org", lic: ""},
+		{why: "approved before created", name: "a", source: "https://a.example.org", lic: "MIT", approvedAt: 99},
+	} {
+		if err := insert(refused.name, refused.name, refused.source, refused.folder, refused.lic, refused.approvedAt); err == nil {
+			t.Errorf("the table must refuse a row with %s", refused.why)
+		}
+	}
+
+	if err := insert("a", "a", "https://a.example.org", "", "MIT", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := insert("b", "a", "https://a.example.org", "", "MIT", nil); err == nil {
+		t.Error("the table must refuse a second row with the same folded name")
 	}
 }
 
@@ -221,7 +267,7 @@ func TestOpenExistingRefusesOldSchemaWithoutMigrating(t *testing.T) {
 	}
 
 	_, err := OpenExisting(context.Background(), path)
-	if err == nil || err.Error() != "the database is at schema version 3, this program needs 4: start the new service first" {
+	if err == nil || err.Error() != "the database is at schema version 3, this program needs 5: start the new service first" {
 		t.Fatalf("an operator command must refuse schema version 3 with the upgrade instruction: %v", err)
 	}
 
@@ -244,7 +290,7 @@ func TestOldCommandRefusesNewServiceSchema(t *testing.T) {
 	}
 
 	_, err = openExisting(context.Background(), path, oldAccountMigrations(t))
-	if err == nil || err.Error() != "the database is at schema version 4, this program needs 3: start the new service first" {
+	if err == nil || err.Error() != "the database is at schema version 5, this program needs 3: start the new service first" {
 		t.Fatalf("an older command must refuse the newer service schema: %v", err)
 	}
 
@@ -255,7 +301,7 @@ func TestOldCommandRefusesNewServiceSchema(t *testing.T) {
 
 	defer func() { _ = check.Close() }()
 
-	if version, versionErr := schemaVersion(context.Background(), check.DB()); versionErr != nil || version != 4 {
+	if version, versionErr := schemaVersion(context.Background(), check.DB()); versionErr != nil || version != 5 {
 		t.Fatalf("the old command must not change the new service schema: version %d (%v)", version, versionErr)
 	}
 }

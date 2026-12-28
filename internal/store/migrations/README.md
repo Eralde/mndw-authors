@@ -7,3 +7,7 @@ never edited: a change is a new file.
 `0001_accounts.sql` holds accounts, sign-up links and sessions. Link tokens and session ids are stored as their
 SHA-256, never as the value. `0004_admin_authentication.sql` adds blocking, encrypted authenticator enrollment and
 per-session admin verification; migration `0001` stays unchanged.
+
+`0005_plugin_registrations.sql` stores each author's plugin name, folded uniqueness key, source address, folder,
+license, timestamps and optional approval time. Unapproved registrations expire after 30 days: reading ignores them by the
+clock and the next registration removes them from the file; approved names stay reserved.

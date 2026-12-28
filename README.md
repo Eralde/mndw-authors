@@ -8,8 +8,8 @@ signs with mndw's own command.
 
 **State: in development.** The service has settings, the SQLite store with its migrations, the web layer (security
 headers, request log, error pages, CSRF checks, `/healthz`), the development mail outbox, the English and Russian text
-catalog, letters through a mail provider, and accounts: sign-up, login and sessions. There are no plugins or builds yet, and
-nothing to install or deploy; the rest of this page describes what the service is meant to be.
+catalog, letters through a mail provider, accounts, and plugin registration pages. Version submissions and builds do
+not exist yet, and there is nothing to install or deploy; the rest of this page describes the service's current limits.
 
 To try it, run `go run ./cmd/mndw-authors --dev` and open <http://127.0.0.1:8080/>. Development mode uses a temporary
 database, opens sign-up and writes letters to files (the link of the sign-up letter is in the `.eml` file; the log names the
@@ -74,6 +74,41 @@ What is stored for the limits: the e-mail address as typed at sign-up, reset or 
 without a `+tag` part) and the client address, in the database, until the window ends (at most 24 hours); an expired
 row is deleted at the next counted request or at the next start, so it can stay a little longer. An address that is not
 valid is not stored.
+
+## Plugin registrations
+
+A confirmed, signed-in, unblocked account can hold up to 10 plugin names at a time. This is a cap on held names and not
+a rate: names are what an author can squat, and a cap needs no counter that a restart or a clock change could reset.
+Each registration stores a name, an `https` source address, an optional folder and one SPDX license from the list on
+the form. Names follow the manifest's lowercase name syntax and are at most 64 characters. The service refuses names
+that are built in, reserved in the settings, already held by another registration, or look like one of those. Names
+look alike when they are equal after this fold: lowercase, `0`→`o`, `1` and `i`→`l`, `m`→`rn`, `w`→`vv`, and every
+hyphen removed, so `file-browser`, `filebrowser` and `filebrowser-` are one name. A look-alike answer never says whose
+name it is. The database decides between two registrations that arrive at the same moment.
+
+The source address is checked without contacting it: `https`, a dotted host that is not an IP address in any
+spelling, no port, sign-in details, query or fragment, no `.` or `..` segment in the path, printable ASCII only. It is
+saved and shown as one spelling: a lowercase host, no trailing slash, no `.git`. The folder is relative, empty for the
+source root, and cannot contain `..`, a leading slash, backslashes, spaces at either end or characters that are not
+printable (direction marks, zero-width characters, no-break spaces). Addresses and folders are always shown as text;
+only a checked `https` address is a link, with `rel="noopener noreferrer nofollow"`.
+
+Every name that begins with `mndw-`, and `mndw` itself, is reserved too, also in look-alike spellings of the start
+(`rnndw-x`, `mndvv-x`, any number of hyphens). `mndwx` and `my-mndw-x` are other names and stay allowed.
+
+The config file can set `reserved_plugin_names` to a list of additional reserved names; they are added to the defaults
+(`admin`, `api`, `mndw`, `plugins`, `system`), which always stay reserved. Built-in plugin names always come from the
+shared mndw module.
+
+Storage and retention: a row holds the account id, the name, its folded comparison key, the address, folder, license,
+creation and update times and the approval time. A name without an approved version is held for 30 days from
+registration; the plugin page shows the exact end. The hold ends by the clock: reading and changing ignore a row
+whose 30 days have passed, and only a new registration removes such rows from the file, so no cleanup job decides when
+a name becomes free and a page read never deletes anything. Authors can change the address, folder and license at
+any time, and give a name back at once while it has no approved version; a name with an approved version stays held.
+A blocked account keeps its rows and the hold keeps running. Deleting an account removes its unapproved rows and
+keeps its approved ones, so a published name cannot be taken by someone else. `account export` lists the rows that
+remain.
 
 ## Forgotten and changed passwords
 
@@ -177,8 +212,9 @@ mndw-authors "$@" account unblock "$ACCOUNT_ID" 2>> "$COMMAND_LOG"
 
 Deletion asks the operator to type the address again. `--yes` skips that prompt. The database row, author id, display
 name and creation time stay so published plugin records can still name the author. The address, password hash,
-sessions, reset and sign-up links, account counters and authenticator data are removed. Backups and earlier service
-logs are not changed. Mail sent before deletion may remain in the provider's records under its retention policy.
+sessions, reset and sign-up links, account counters, unapproved plugin registrations and authenticator data are
+removed. Approved plugin registrations remain to keep their names reserved. Backups and earlier service logs are not
+changed. Mail sent before deletion may remain in the provider's records under its retention policy.
 
 ```sh
 mndw-authors "$@" account delete "$ACCOUNT_ID" --yes 2>> "$COMMAND_LOG"

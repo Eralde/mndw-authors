@@ -161,8 +161,8 @@ func TestCreatingTheAccountSignsThePersonInAndDeletesTheLinks(t *testing.T) {
 	}
 
 	if resp, page := env.Do(t, http.MethodGet, "/account", nil, "Cookie", withCookie(cookie)); resp.StatusCode != http.StatusOK ||
-		!strings.Contains(page, "Ann Lee") {
-		t.Errorf("the session must work at once, and a reload repeats nothing: %d", resp.StatusCode)
+		!strings.Contains(page, "Ann Lee") || !strings.Contains(page, `<a href="/plugins">`) {
+		t.Errorf("the session must work at once, the account page links to the plugin list, and a reload repeats nothing: %d", resp.StatusCode)
 	}
 
 	if resp, _ := createAccount(t, env, other, "Ann Again", "ann-again"); resp.StatusCode != http.StatusOK || accountCount(t, env) != 1 {

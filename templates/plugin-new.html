@@ -1,0 +1,28 @@
+{{define "content"}}<h1>{{.Title}}</h1>
+<p>{{.T "plugins.new_intro"}}</p>
+{{if .Data.LimitReached}}<p class="notice" role="alert">{{.T "plugins.limit" .Data.MaxRegistrations}}</p>{{end}}
+<form method="post" action="/plugins" class="stacked">
+<input type="hidden" name="csrf_token" value="{{.CSRF}}">
+<label for="plugin-name">{{.T "plugins.name"}}</label>
+<input id="plugin-name" name="name" type="text" value="{{.Data.Name}}" maxlength="64" pattern="[a-z0-9][a-z0-9\-]*" required autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="plugin-name-help{{if .Data.NameErrorKey}} plugin-name-error{{end}}" {{if .Data.NameErrorKey}}aria-invalid="true"{{end}}>
+<p id="plugin-name-help" class="field-help">{{.T "plugins.name_rule"}}</p>
+{{if .Data.NameErrorKey}}<p id="plugin-name-error" class="field-error" role="alert">{{.T .Data.NameErrorKey}}</p>{{end}}
+<label for="plugin-source">{{.T "plugins.source"}}</label>
+<input id="plugin-source" name="source_url" type="url" value="{{.Data.SourceURL}}" maxlength="2048" required autocomplete="url" aria-describedby="plugin-source-help{{if .Data.SourceErrorKey}} plugin-source-error{{end}}" {{if .Data.SourceErrorKey}}aria-invalid="true"{{end}}>
+<p id="plugin-source-help" class="field-help">{{.T "plugins.source_rule"}}</p>
+{{if .Data.SourceErrorKey}}<p id="plugin-source-error" class="field-error" role="alert">{{.T .Data.SourceErrorKey}}</p>{{end}}
+<label for="plugin-folder">{{.T "plugins.folder"}}</label>
+<input id="plugin-folder" name="folder" type="text" value="{{.Data.Folder}}" maxlength="1024" aria-describedby="plugin-folder-help{{if .Data.FolderErrorKey}} plugin-folder-error{{end}}" {{if .Data.FolderErrorKey}}aria-invalid="true"{{end}}>
+<p id="plugin-folder-help" class="field-help">{{.T "plugins.folder_rule"}}</p>
+{{if .Data.FolderErrorKey}}<p id="plugin-folder-error" class="field-error" role="alert">{{.T .Data.FolderErrorKey}}</p>{{end}}
+<label for="plugin-license">{{.T "plugins.license"}}</label>
+<select id="plugin-license" name="license" required aria-describedby="plugin-license-help{{if .Data.LicenseErrorKey}} plugin-license-error{{end}}" {{if .Data.LicenseErrorKey}}aria-invalid="true"{{end}}>
+<option value="">{{.T "plugins.choose_license"}}</option>
+{{range .Data.Licenses}}<option value="{{.}}"{{if eq . $.Data.License}} selected{{end}}>{{.}}</option>
+{{end}}</select>
+<p id="plugin-license-help" class="field-help">{{.T "plugins.license_rule"}}</p>
+{{if .Data.LicenseErrorKey}}<p id="plugin-license-error" class="field-error" role="alert">{{.T .Data.LicenseErrorKey}}</p>{{end}}
+<button type="submit">{{.T "plugins.register"}}</button>
+</form>
+<p><a href="/plugins">{{.T "plugins.back"}}</a></p>
+{{end}}

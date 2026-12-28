@@ -1,0 +1,13 @@
+{{define "content"}}<h1>{{.Title}}</h1>
+<p><a href="/plugins/new">{{.T "plugins.new"}}</a></p>
+{{if .Data.Plugins}}
+<ul>
+{{range .Data.Plugins}}
+<li><a href="/plugins/{{.ID}}">{{.Name}}</a> — {{.License}}
+{{if .ApprovedAt}}<span>{{$.T "plugins.approved"}}</span>{{else}}<span>{{$.T "plugins.hold_until" .HoldExpiresLabel}}</span>{{end}}</li>
+{{end}}
+</ul>
+{{else}}
+<p>{{.T "plugins.empty"}}</p>
+{{end}}
+{{end}}

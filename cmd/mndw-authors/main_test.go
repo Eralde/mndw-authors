@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -57,6 +58,20 @@ func TestDevServiceServesAndStopsCleanly(t *testing.T) {
 		t.Errorf("want /healthz 200, got %d", resp.StatusCode)
 	}
 
+	// The plugin pages are registered: an anonymous visitor is sent to sign in, not told that the page is missing.
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+	resp, err = noRedirect.Get("http://" + listening + "/plugins")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_ = resp.Body.Close()
+
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/login" {
+		t.Errorf("want /plugins to send an anonymous visitor to /login, got %d %q", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
 	req, err := http.NewRequest("GET", "http://"+listening+"/healthz", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -85,6 +100,14 @@ func TestDevServiceServesAndStopsCleanly(t *testing.T) {
 
 	if entries, _ := os.ReadDir(tmp); len(entries) != 0 {
 		t.Errorf("the temporary data folder must be removed after the stop, found %d entries", len(entries))
+	}
+}
+
+func TestPluginPagesTakeTheReservedNamesOfTheSettings(t *testing.T) {
+	options := pluginOptions(config.Settings{ReservedPluginNames: []string{"mndw", "team-tools"}}, nil, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+
+	if !slices.Equal(options.ReservedPluginNames, []string{"mndw", "team-tools"}) {
+		t.Fatalf("the reserved names of the settings must reach the plugin pages: %v", options.ReservedPluginNames)
 	}
 }
 
