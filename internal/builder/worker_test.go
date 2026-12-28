@@ -1,15 +1,27 @@
 package builder
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"mime/multipart"
+	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/eralde/mndw-authors/internal/clock"
 	"github.com/eralde/mndw-authors/internal/jobs"
@@ -25,12 +37,39 @@ type stand struct {
 	host   *hostRunner
 	worker *Worker
 	repo   *testRepo
+	clock  *clock.Fake
 }
 
 // newStand joins the real service and its socket API, the client, the worker and the builder; only the container is
 // the host's own git and sh.
 func newStand(t *testing.T) *stand {
 	t.Helper()
+
+	return newStandWithLog(t, 4096)
+}
+
+// newStandWithLog is a stand whose service keeps a log up to logBytes.
+func newStandWithLog(t *testing.T, logBytes int64) *stand {
+	t.Helper()
+
+	return newStandWith(t, standOptions{logBytes: logBytes})
+}
+
+// standOptions changes what a stand has by default; a zero field keeps the default.
+type standOptions struct {
+	logBytes int64
+	leaseTTL time.Duration
+	// wrap puts a handler in front of the API; it gets the service's clock.
+	wrap            func(http.Handler, *clock.Fake) http.Handler
+	progressTimeout time.Duration
+}
+
+func newStandWith(t *testing.T, o standOptions) *stand {
+	t.Helper()
+
+	if o.logBytes == 0 {
+		o.logBytes = 4096
+	}
 
 	repo := newRepo(t)
 
@@ -43,9 +82,12 @@ func newStand(t *testing.T) *stand {
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
+	fake := clock.NewFake(time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC))
+
 	svc, err := jobs.New(jobs.Options{
 		Store:      db,
-		Clock:      clock.NewFake(time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)),
+		Clock:      fake,
+		LeaseTTL:   o.leaseTTL,
 		Logger:     logger,
 		Dir:        filepath.Join(t.TempDir(), "jobs"),
 		AllowLocal: true,
@@ -53,7 +95,7 @@ func newStand(t *testing.T) *stand {
 			Snapshot:   snapshot.Limits{MaxEntries: 100, MaxBytes: 64 << 10},
 			PatchBytes: 4096,
 			LockBytes:  4096,
-			LogBytes:   4096,
+			LogBytes:   o.logBytes,
 		},
 	})
 	if err != nil {
@@ -65,19 +107,31 @@ func newStand(t *testing.T) *stand {
 		t.Fatal(err)
 	}
 
-	srv := httptest.NewServer(api.Handler())
+	handler := api.Handler()
+
+	if o.wrap != nil {
+		handler = o.wrap(handler, fake)
+	}
+
+	srv := httptest.NewServer(handler)
 
 	t.Cleanup(srv.Close)
 
 	host, b := newHost(t)
 	client := &Client{http: srv.Client(), token: workerToken, base: srv.URL}
 
-	worker, err := NewWorker(WorkerOptions{Client: client, Builder: b, Logger: logger, HeartbeatEvery: 20 * time.Millisecond})
+	worker, err := NewWorker(WorkerOptions{
+		Client:          client,
+		Builder:         b,
+		Logger:          logger,
+		HeartbeatEvery:  20 * time.Millisecond,
+		ProgressTimeout: o.progressTimeout,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	return &stand{svc: svc, client: client, host: host, worker: worker, repo: repo}
+	return &stand{svc: svc, client: client, host: host, worker: worker, repo: repo, clock: fake}
 }
 
 func (s *stand) enqueue(t *testing.T, tag string, previous int64) int64 {
@@ -114,6 +168,9 @@ func (s *stand) job(t *testing.T, id int64) jobs.Job {
 func TestWorkerRunsAJobAndItsDifference(t *testing.T) {
 	s := newStand(t)
 
+	s.host.path = fakePnpmWithCLI(t, fakeCLI)
+
+	writePlugin(s.repo, ".", backendPackage)
 	s.repo.write("a.txt", "one\n")
 
 	commit1 := s.repo.commit("one")
@@ -128,6 +185,30 @@ func TestWorkerRunsAJobAndItsDifference(t *testing.T) {
 
 	if job.State != jobs.StateSucceeded || job.Commit != commit1 || job.Diffed || job.SnapshotSize == 0 {
 		t.Fatalf("first job = %+v", job)
+	}
+
+	// The archives are the service's: a name, a version and one stored file for each target, byte for byte.
+	archives, err := s.svc.Archives(context.Background(), first)
+	if err != nil || len(archives) != 3 || job.PluginName != "ping-widget" || job.PluginVersion != "1.1.2" {
+		t.Fatalf("archives %+v job %+v: %v", archives, job, err)
+	}
+
+	for _, archive := range archives {
+		file, openErr := s.svc.Open(context.Background(), first, jobs.ArchiveFile(archive.Target))
+
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+
+		text, _ := io.ReadAll(file)
+
+		_ = file.Close()
+
+		sum := sha256.Sum256(text)
+
+		if string(text) != "archive ping-widget "+archive.Target || archive.SHA256 != hex.EncodeToString(sum[:]) || archive.Size != int64(len(text)) {
+			t.Errorf("archive %+v holds %q", archive, text)
+		}
 	}
 
 	s.repo.write("a.txt", "two\n")
@@ -348,5 +429,217 @@ func TestAFullPieceOfLogWithMarkupCharactersFitsTheProgressCall(t *testing.T) {
 
 	if len(raw) > 32<<10 || strings.Contains(string(raw), "\\u003c") {
 		t.Fatalf("%d bytes for %d characters", len(raw), maxLogPiece)
+	}
+}
+
+// The log of a failed build ends with the reason it failed, however much the build printed before, and the lines of an
+// earlier stage are still in the stored file. It goes through the real client, the heartbeat and the service.
+func TestTheStoredLogOfALongBuildKeepsTheEarlierStageAndTheReason(t *testing.T) {
+	for _, kib := range []int{200, 2048} {
+		t.Run(fmt.Sprintf("%d KiB", kib), func(t *testing.T) {
+			s := newStandWithLog(t, 256<<10)
+
+			s.host.path = fakePnpmWithCLI(t, "#!/bin/sh\nyes 'a line of build noise' | head -c "+strconv.Itoa(kib<<10)+" >&2\n"+
+				"echo 'THE REASON IT FAILED' >&2\nexit 1\n")
+
+			writePlugin(s.repo, ".", plainPackage)
+			s.repo.commit("one")
+			git(t, s.repo.dir, "tag", "v1")
+
+			id := s.enqueue(t, "v1", 0)
+
+			s.host.replace = func(_ context.Context, spec Spec) (int, error, bool) {
+				if stageName(spec) == "resolve" {
+					_, _ = io.WriteString(spec.Stderr, "A LINE OF THE FIRST STAGE\n")
+				}
+
+				return 0, nil, false
+			}
+
+			s.runOne(t)
+
+			if job := s.job(t, id); job.ErrorCode != jobs.CodeBuildFailed {
+				t.Fatalf("job = %+v", job)
+			}
+
+			file, err := s.svc.Open(context.Background(), id, jobs.FileLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer func() { _ = file.Close() }()
+
+			log, _ := io.ReadAll(file)
+			text := string(log)
+
+			if !strings.HasPrefix(text, "A LINE OF THE FIRST STAGE\n") || !strings.HasSuffix(text, "THE REASON IT FAILED\n") ||
+				!strings.Contains(text, "bytes of this stage's log are missing here]") || len(log) > 256<<10 {
+				t.Fatalf("the log of %d bytes: start %q, end %q", len(log), text[:min(80, len(text))], text[max(0, len(text)-80):])
+			}
+		})
+	}
+}
+
+// The parts of a result go in the service's fixed order, whatever order the author's stream put the archives in.
+func TestResultPartsOfTheArchivesGoInTheFixedOrder(t *testing.T) {
+	dir := t.TempDir()
+	res := Result{}
+
+	for _, target := range []string{"mipsel", "aarch64", "mips"} {
+		path := filepath.Join(dir, target)
+
+		if err := os.WriteFile(path, []byte(target), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		res.Archives = append(res.Archives, Archive{Target: target, Path: path})
+	}
+
+	var body bytes.Buffer
+
+	form := multipart.NewWriter(&body)
+
+	if err := writeResult(form, res); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := multipart.NewReader(&body, form.Boundary())
+	names := []string{}
+
+	for {
+		part, err := reader.NextPart()
+		if err != nil {
+			break
+		}
+
+		names = append(names, part.FormName())
+	}
+
+	if want := []string{"meta", "archive-aarch64", "archive-mips", "archive-mipsel"}; !slices.Equal(names, want) {
+		t.Fatalf("parts: %v, want %v", names, want)
+	}
+}
+
+// The upload of the result can take longer than the lease. The service's clock runs ten times faster than the test's:
+// the lease of one second is gone after a tenth of a second without a heartbeat, and the result takes three times that.
+// The job is done all the same, because the heartbeat goes on until the result is sent.
+func TestASlowUploadOfTheResultKeepsTheLease(t *testing.T) {
+	s := newStandWith(t, standOptions{
+		leaseTTL: time.Second,
+		wrap: func(next http.Handler, fake *clock.Fake) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/result") {
+					for range 30 {
+						time.Sleep(10 * time.Millisecond)
+
+						fake.Advance(100 * time.Millisecond)
+					}
+				}
+
+				next.ServeHTTP(w, r)
+			})
+		},
+	})
+
+	s.host.path = fakePnpmWithCLI(t, fakeCLI)
+
+	writePlugin(s.repo, ".", backendPackage)
+	s.repo.commit("one")
+	git(t, s.repo.dir, "tag", "v1")
+
+	id := s.enqueue(t, "v1", 0)
+
+	s.runOne(t)
+
+	if job := s.job(t, id); job.State != jobs.StateSucceeded {
+		t.Fatalf("job = %+v", job)
+	}
+}
+
+// A piece of the log whose call failed goes back and is sent with the next call, once and in order; a call that hangs
+// is ended at its time limit.
+func TestAPieceOfTheLogWhoseCallFailedIsSentWithTheNextOne(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		received []string
+		calls    int
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req jobs.ProgressRequest
+
+		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		mu.Lock()
+
+		calls++
+
+		n := calls
+
+		if n != 1 && n != 2 {
+			received = append(received, req.Log)
+		}
+
+		mu.Unlock()
+
+		switch n {
+		case 1:
+			http.Error(w, "broken", http.StatusInternalServerError)
+		case 2:
+			<-r.Context().Done()
+		}
+	}))
+
+	t.Cleanup(srv.Close)
+
+	s := &session{
+		client:  &Client{http: srv.Client(), token: workerToken, base: srv.URL},
+		id:      1,
+		lease:   "lease",
+		cancel:  func(error) {},
+		timeout: 100 * time.Millisecond,
+	}
+
+	s.Log("the only line é\n")
+
+	if err := s.send(context.Background(), jobs.ProgressRequest{}); err == nil {
+		t.Fatal("a call answered with 500 is not an error")
+	}
+
+	s.Log("the second line\n")
+
+	if err := s.send(context.Background(), jobs.ProgressRequest{}); err == nil {
+		t.Fatal("a call that hangs is not an error")
+	}
+
+	s.Log("the third line\n")
+
+	if err := s.send(context.Background(), jobs.ProgressRequest{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.send(context.Background(), jobs.ProgressRequest{}); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+
+	defer mu.Unlock()
+
+	if want := []string{"the only line é\nthe second line\nthe third line\n", ""}; !slices.Equal(received, want) {
+		t.Fatalf("the service got %q, want %q", received, want)
+	}
+}
+
+// A piece that goes back does not make the buffer larger than its cap, and is cut between characters.
+func TestAPieceThatGoesBackStaysWithinTheBuffersCap(t *testing.T) {
+	s := &session{}
+
+	s.log = []byte(strings.Repeat("é", maxLogBuffer/2))
+
+	s.putBack("é" + strings.Repeat("a", 10))
+
+	if len(s.log) > maxLogBuffer || !utf8.Valid(s.log) || !strings.HasPrefix(string(s.log), "éaaaaaaaaaa") {
+		t.Fatalf("the buffer is %d bytes, valid %v", len(s.log), utf8.Valid(s.log))
 	}
 }

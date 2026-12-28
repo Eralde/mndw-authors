@@ -15,3 +15,7 @@ clock and the next registration removes them from the file; approved names stay 
 `0006_build_jobs.sql` is the queue of build jobs: address, tag, folder, the lease (only its SHA-256), the recorded
 commit, the error code and the sizes of the files a finished job left. A job holds no account; the files (snapshot,
 patch, log) are outside the database, in a folder named by the job's number.
+
+`0007_build_archives.sql` adds the plugin name and version the builder read from the snapshot's manifest to each job,
+and one row per archive of a finished build (target, size, SHA-256). The archives are files in the job's folder; the
+service never opens one.

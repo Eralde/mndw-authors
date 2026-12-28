@@ -27,6 +27,11 @@ const (
 	exitToolchain       = 43
 	exitUnpackFailed    = 44
 	exitDiffFailed      = 45
+	exitBuildFailed     = 61
+	exitOutOfMemory     = 62
+	exitNoArchive       = 63
+	// exitKilled is what a container that the kernel stopped for memory shows: 128 and SIGKILL.
+	exitKilled = 137
 )
 
 // writeScripts puts the stage scripts in a folder the containers mount read only. The folder is made again at every

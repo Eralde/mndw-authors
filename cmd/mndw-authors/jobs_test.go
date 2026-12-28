@@ -61,7 +61,8 @@ func TestOnlyADevelopmentRunTakesAFileSourceThroughTheJobCommand(t *testing.T) {
 		t.Fatalf("--dev takes a file source: %d %q %s", code, out, stderr)
 	}
 
-	if code, out, _ := runJob(t, production, "show", "1"); code != 0 || !strings.HasPrefix(out, "state=queued ") {
+	if code, out, _ := runJob(t, production, "show", "1"); code != 0 || !strings.HasPrefix(out, "state=queued ") ||
+		!strings.HasSuffix(out, " plugin= version= archives=0\n") {
 		t.Fatalf("show: %d %q", code, out)
 	}
 

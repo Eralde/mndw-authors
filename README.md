@@ -367,7 +367,8 @@ the queue and the files; it never reads a repository itself. A second program, t
 - **Failure codes** are the only failure text that is stored or shown: `canceled`, `builder-lost`, `builder-error`,
   `tag-not-found`, `tag-not-commit`, `tag-moved`, `host-not-allowed`, `source-unavailable`, `source-too-large`,
   `source-invalid`, `folder-not-found`, `lockfile-missing`, `go-sum-missing`, `dependencies-failed`,
-  `dependencies-too-large`, `toolchain-not-allowed`, `time-limit`. The list is in `internal/jobs/codes.go`.
+  `dependencies-too-large`, `toolchain-not-allowed`, `time-limit`, `build-failed`, `build-time-limit`,
+  `build-out-of-memory`, `build-no-room`, `build-no-archive`, `archives-too-large`. The list is in `internal/jobs/codes.go`.
 - **Operator commands.** `mndw-authors job enqueue [--previous N] <address> <tag> [folder]` and `job show <n>` work on
   the data folder, as the account commands do.
 - **Egress proxy** (`internal/builder/egress`). A build container has no network. The builder runs one small proxy per
@@ -384,8 +385,10 @@ is not opened and no job runs.
 
 ### The builder
 
-`mndw-authors-builder` runs as its own Unix user. It asks the service for a job and runs four stages, each in a new
-rootless podman container made from one image that is never pulled:
+`mndw-authors-builder` runs as its own Unix user. It asks the service for a job and runs five stages, each in a new
+rootless podman container made from one image that is never pulled. The build image is the only one that has pnpm, Go and the
+plugin toolchains, so the dependencies stage (3) and the build stage (5) need it; the other three need only Git and a few
+standard tools:
 
 1. **resolve** reads the tag with `git ls-remote` and prints the commit (40 hex digits). The commit is recorded at the
    service before anything is fetched. A missing tag is `tag-not-found`; a tag that leads to a tag, a tree or a file is
@@ -410,15 +413,46 @@ rootless podman container made from one image that is never pulled:
    attributes, no external program and no text conversion. Lockfiles (`pnpm-lock.yaml`, `go.mod`, `go.sum`) go into a
    difference of their own. Both are cut at their caps, and a cut is marked, so a cut difference never reads as "no
    change". Control characters, bad UTF-8 and lines over 8 KiB are cleaned or cut.
+5. **build** unpacks the stored snapshot and the installed dependencies read only inputs (`source.tar`, `deps.tar`) and
+   runs the plugin's own locked `@mndw/cli`, `mndw zip --target all`, in the plugin folder: no proxy, no relay, no
+   network at all. The environment holds nothing of the server: Go gets `GOPROXY=off`, `GOFLAGS=-mod=readonly`,
+   `GOTOOLCHAIN=local`, `GOWORK=off`, `CGO_ENABLED=0` and every cache in `/work`. This is the one stage whose `/work` may
+   run programs (no `noexec`): the bundlers' native modules are loaded from there. `/work` is memory, so the cap of the
+   container (4 GiB) holds the 2 GiB of `/work` and the processes together; the time limit is 15 minutes. The plugin's
+   own code runs here on purpose, so the container and everything it writes is hostile. It hands back one tar on
+   stdout, and the builder reads it as hostile: only plain files, only the names the manifest gives (`<name>.zip`, or
+   `<name>-aarch64.zip`, `-mips.zip`, `-mipsel.zip` when `package.json` has `mndw.backendBuildScript`), each once, each at
+   most 10 MiB, 30 MiB in all, and every file is written under a name the builder chooses. The name and the version of
+   the plugin are read from the snapshot's own `manifest.json`, not from the container. The service stores the archives
+   (`archive.zip` or `archive-<target>.zip` in the job's folder, a size and a digest in `build_archives`) and never opens
+   one. What is in an archive is wholly the author's: a replaced `mndw` can write any zip that has the right name, so
+   the contents are judged later, by the checks of the plugin repository, not here. The log of every stage keeps its start (16 KiB, sent as it is written) and its end (the last 32 KiB, sent when the
+   stage ends), with one line between them that says how many bytes are missing; the service keeps the end of the
+   whole log as a second line, behind a first line that says that its start is missing.
+
+An exit of the container becomes a code of its own: a build that fails is `build-failed`, one that runs over its time
+limit `build-time-limit`, one that the kernel kills for memory `build-out-of-memory`, a full `/work` `build-no-room`,
+a build that ends without every archive it should have made `build-no-archive`, and archives or output over the caps
+`archives-too-large`.
 
 A stage that reaches the network (resolve and fetch of an https source, and dependencies) runs the builder's own program
 inside the container as a small relay to the proxy socket, so build the builder with `CGO_ENABLED=0`.
+
+A container that outlives the builder (the builder was killed while one ran) would hold up to 4 GiB beside the next
+job's. Every container the builder starts carries a label with the identity of its work folder, a random number written
+once into `builder.lock` in that folder (so it stays with the folder when the folder is moved or reached through a
+link). The builder removes the containers with its own label before it takes its first job and refuses to start when one
+cannot be removed (the message says to remove it with podman by hand). After a container that is still there at the end of a run, no further
+job is taken until it is gone. Another builder's containers and containers with a similar name are never touched. A
+builder holds a lock on its work folder, so a second builder on the same folder refuses to start.
 
 The host never unpacks an author's archive; every unpacking happens inside a container. What the builder keeps of a
 job (the snapshot, the installed dependencies for the later build stage) is in `--work-dir`, removed when the job ends.
 
 ```sh
 sh scripts/dev-image.sh                      # a small local image with git and busybox, built with no network
+# That image runs the first three stages. A plugin with a package.json also needs pnpm and the build stage: use the
+# build image (image/build.sh) as --image then.
 go run ./cmd/mndw-authors --dev --data-dir "$DATA_DIR" &
 go run ./cmd/mndw-authors --dev --data-dir "$DATA_DIR" job enqueue file:///path/to/repo v1 plugin
 go run ./cmd/mndw-authors-builder --dev --socket "$DATA_DIR/jobs.sock" --work-dir "$WORK_DIR" \
@@ -429,7 +463,10 @@ go run ./cmd/mndw-authors --dev --data-dir "$DATA_DIR" job show 1
 Tests that run real containers are behind a tag and fail, never skip, when the image is missing:
 `go test -tags podman ./internal/builder/` (image from `MNDW_TEST_IMAGE`, default the one `dev-image.sh` makes).
 The build image is made by `image/build.sh` (see `image/README.md`). The install test needs it and has its own tag:
-`MNDW_BUILD_IMAGE=<image> go test -tags 'podman buildimage' -run TestBuildImageDependencies ./internal/builder/`.
+`MNDW_BUILD_IMAGE=<image> go test -tags 'podman buildimage' -run TestBuildImageDependencies ./internal/builder/`. The
+hostile-build tests (a build that reaches for the network, fills memory, `/work`, the process table, the log, leaves a
+process behind, ignores signals, hands back links, ten thousand files, an oversize archive, or is no CLI at all) are
+`TestBuildImageHostileBuilds` under the same tags; each leaves no container behind and is followed by an honest job.
 
 ## What it is not
 

@@ -335,6 +335,94 @@ func TestBuildJobsMigrationKeepsAccountsAndRegistrations(t *testing.T) {
 	}
 }
 
+// A database of the version before archives, with a job that finished well, opens with the current code: the job keeps
+// everything it had, has no name and no archive, and the new table holds only what the service may store.
+func TestBuildArchivesMigrationKeepsAFinishedJob(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "authors.db")
+	oldFiles := make(map[string]string)
+
+	for _, name := range []string{
+		"0001_accounts.sql",
+		"0002_request_limits.sql",
+		"0003_reset_links.sql",
+		"0004_admin_authentication.sql",
+		"0005_plugin_registrations.sql",
+		"0006_build_jobs.sql",
+	} {
+		data, err := fs.ReadFile(migrationFiles, "migrations/"+name)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		oldFiles[name] = string(data)
+	}
+
+	old := openTest(t, path, source(oldFiles))
+
+	if _, err := old.DB().Exec(
+		`INSERT INTO build_jobs (state, source_url, tag, folder, created_at, attempts, finished_at, commit_sha, snapshot_size,
+			snapshot_sha256) VALUES ('succeeded', 'https://git.example.org/ping', 'v1', 'p', 1, 1, 2, ?, 10, ?)`,
+		strings.Repeat("a", 40), strings.Repeat("b", 64),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	current, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = current.Close() }()
+
+	if count(t, current, `SELECT COUNT(*) FROM build_jobs WHERE state = 'succeeded' AND snapshot_size = 10 AND plugin_name = ''
+		AND plugin_version = '' AND commit_sha = '`+strings.Repeat("a", 40)+`'`) != 1 ||
+		count(t, current, "SELECT COUNT(*) FROM build_archives") != 0 {
+		t.Fatal("the finished job must survive, with no name and no archive")
+	}
+
+	insert := func(job int, target string, size int64, sum string) error {
+		_, execErr := current.DB().Exec("INSERT INTO build_archives (job_id, target, size, sha256) VALUES (?, ?, ?, ?)", job, target, size, sum)
+
+		return execErr
+	}
+
+	digest := strings.Repeat("c", 64)
+
+	if err = insert(1, "mips", 5, digest); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, refused := range []struct {
+		why    string
+		job    int
+		target string
+		size   int64
+		sum    string
+	}{
+		{"a second archive of one target", 1, "mips", 5, digest},
+		{"a target that nobody builds", 1, "armv7", 5, digest},
+		{"an empty archive", 1, "mipsel", 0, digest},
+		{"a digest of the wrong length", 1, "mipsel", 5, "abc"},
+		{"an archive of a job that does not exist", 99, "mipsel", 5, digest},
+	} {
+		if err = insert(refused.job, refused.target, refused.size, refused.sum); err == nil {
+			t.Errorf("the table must refuse %s", refused.why)
+		}
+	}
+
+	if _, err = current.DB().Exec("UPDATE build_jobs SET plugin_name = ? WHERE id = 1", strings.Repeat("a", 65)); err == nil {
+		t.Error("the table must refuse a name over 64 characters")
+	}
+
+	if _, err = current.DB().Exec("DELETE FROM build_jobs WHERE id = 1"); err != nil || count(t, current, "SELECT COUNT(*) FROM build_archives") != 0 {
+		t.Errorf("the archives of a deleted job must go with it: %v", err)
+	}
+}
+
 func oldAccountMigrations(t *testing.T) migrationSource {
 	t.Helper()
 

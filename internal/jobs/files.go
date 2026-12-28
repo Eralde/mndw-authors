@@ -43,9 +43,13 @@ func cleanLog(text string) string {
 	return out.String()
 }
 
-// appendLog adds a cleaned piece to the job's log up to the cap and returns the new size and whether anything was
-// left out. The file is first cut back to the size the database knows, so a write whose transaction did not commit
-// cannot leave bytes behind that the next piece lands after.
+// logCutMarker is the first line of a log whose start was dropped to stay within the cap.
+const logCutMarker = "[the start of the log is missing: it was longer than the limit]\n"
+
+// appendLog adds a cleaned piece to the job's log and returns the new size and whether the start was dropped. A log
+// that outgrows the cap keeps its end, which is where a failed build says why, behind a first line that says the start
+// is missing. The file is first cut back to the size the database knows, so a write whose transaction did not commit
+// cannot leave bytes behind that the next piece lands after; a log that is rewritten is replaced as a whole.
 func (s *Service) appendLog(job Job, piece string) (int64, bool, error) {
 	truncated := job.LogTruncated
 
@@ -54,20 +58,24 @@ func (s *Service) appendLog(job Job, piece string) (int64, bool, error) {
 	}
 
 	text := cleanLog(piece)
-	room := s.limits.LogBytes - job.LogSize
-
-	if int64(len(text)) > room {
-		text = cutAtRune(text, room)
-		truncated = true
-	}
-
 	dir := filepath.Join(s.dir, strconv.FormatInt(job.ID, 10))
 
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0, false, fmt.Errorf("jobs: create the job folder: %w", err)
 	}
 
-	f, err := os.OpenFile(filepath.Join(dir, logFile), os.O_WRONLY|os.O_CREATE, 0o600)
+	path := filepath.Join(dir, logFile)
+
+	if int64(len(text)) > s.limits.LogBytes-job.LogSize {
+		kept, err := s.keepEnd(path, job, text)
+		if err != nil {
+			return 0, false, err
+		}
+
+		return kept, true, nil
+	}
+
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o600)
 	if err != nil {
 		return 0, false, fmt.Errorf("jobs: open the log: %w", err)
 	}
@@ -89,19 +97,44 @@ func (s *Service) appendLog(job Job, piece string) (int64, bool, error) {
 	return job.LogSize + int64(len(text)), truncated, nil
 }
 
-// cutAtRune shortens text to at most limit bytes without cutting a character in two.
-func cutAtRune(text string, limit int64) string {
-	if limit <= 0 {
-		return ""
+// keepEnd replaces the log by its marker and the last bytes of the old log and the new piece, as many as the cap
+// allows, and returns the new size.
+func (s *Service) keepEnd(path string, job Job, text string) (int64, error) {
+	old, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, fmt.Errorf("jobs: read the log: %w", err)
 	}
 
-	cut := int(limit)
+	// Only what the database knows of the file counts; a marker already there is written again.
+	old = old[:min(int64(len(old)), job.LogSize)]
 
-	for cut > 0 && !utf8.RuneStart(text[cut]) {
-		cut--
+	all := strings.TrimPrefix(string(old), logCutMarker) + text
+	room := int(max(s.limits.LogBytes-int64(len(logCutMarker)), 0))
+
+	if len(all) > room {
+		start := len(all) - room
+
+		for start < len(all) && !utf8.RuneStart(all[start]) {
+			start++
+		}
+
+		all = all[start:]
 	}
 
-	return text[:cut]
+	kept := logCutMarker + all
+	temp := path + ".new"
+
+	if err = os.WriteFile(temp, []byte(kept), 0o600); err != nil {
+		return 0, fmt.Errorf("jobs: write the log: %w", err)
+	}
+
+	if err = os.Rename(temp, path); err != nil {
+		_ = os.Remove(temp)
+
+		return 0, fmt.Errorf("jobs: replace the log: %w", err)
+	}
+
+	return int64(len(kept)), nil
 }
 
 // CleanText is the cleaning of a log, for the builder and for the difference files: what comes out is safe to show in a

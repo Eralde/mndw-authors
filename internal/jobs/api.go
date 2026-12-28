@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/eralde/mndw-authors/internal/snapshot"
@@ -177,6 +178,9 @@ type ResultMeta struct {
 	Diffed         bool   `json:"diffed"`
 	PatchTruncated bool   `json:"patch_truncated"`
 	LockTruncated  bool   `json:"lock_truncated"`
+	// Name and Version are what the builder read from the manifest of the snapshot; empty for a failure.
+	Name    string `json:"name"`
+	Version string `json:"version"`
 }
 
 func (a *API) take(w http.ResponseWriter, r *http.Request) {
@@ -349,7 +353,8 @@ func (a *API) result(w http.ResponseWriter, r *http.Request) {
 	deadline(w, a.uploadTimeout)
 
 	limits := a.svc.limits
-	total := a.svc.snapshotInputMax() + limits.PatchBytes + limits.LockBytes + maxMetaBody + 256<<10
+	total := a.svc.snapshotInputMax() + limits.PatchBytes + limits.LockBytes + maxMetaBody + 256<<10 +
+		MaxArchives*MaxArchiveBytes
 
 	r.Body = http.MaxBytesReader(w, r.Body, total)
 
@@ -421,10 +426,10 @@ func (a *API) rejectResult(ctx context.Context, w http.ResponseWriter, id int64,
 	writeError(w, bad.status, bad.reason)
 }
 
-var partOrder = []string{"meta", "snapshot", "patch", "lockfiles"}
+var partOrder = []string{"meta", "snapshot", "patch", "lockfiles", "archive", "archive-aarch64", "archive-mips", "archive-mipsel"}
 
-// readResult reads the parts in their fixed order: meta, then snapshot, patch and lockfiles, each at most once. Every
-// part name is checked against the list, never used as a file name; the files are made by the service.
+// readResult reads the parts in their fixed order: meta, then snapshot, patch, lockfiles and the archives, each at most
+// once. Every part name is checked against the list, never used as a file name; the files are made by the service.
 func (a *API) readResult(mr *multipart.Reader, temps *[]string) (Result, error) {
 	var (
 		res  Result
@@ -476,6 +481,8 @@ func (a *API) readResult(mr *multipart.Reader, temps *[]string) (Result, error) 
 			res.Diffed = meta.Diffed
 			res.PatchTruncated = meta.PatchTruncated
 			res.LockTruncated = meta.LockTruncated
+			res.PluginName = meta.Name
+			res.PluginVersion = meta.Version
 
 			if !meta.OK {
 				// A failed result carries no files: any part after it is out of order.
@@ -505,6 +512,14 @@ func (a *API) readResult(mr *multipart.Reader, temps *[]string) (Result, error) 
 			}
 
 			res.Locks = up
+		default:
+			up, upErr := a.receiveText(part, MaxArchiveBytes, temps)
+
+			if upErr != nil {
+				return Result{}, upErr
+			}
+
+			res.Archives = append(res.Archives, ArchiveUpload{Target: partTarget(partOrder[index]), Upload: up})
 		}
 	}
 
@@ -513,6 +528,11 @@ func (a *API) readResult(mr *multipart.Reader, temps *[]string) (Result, error) 
 	}
 
 	return res, nil
+}
+
+// partTarget is the target an archive part stands for: "archive" has none, "archive-mips" is for mips.
+func partTarget(name string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(name, "archive"), "-")
 }
 
 func indexOf(name string) int {
@@ -573,7 +593,8 @@ func (a *API) receiveSnapshot(part io.Reader, temps *[]string) (*Upload, error) 
 	return &Upload{TempPath: f.Name(), Size: count.n, SHA256: hex.EncodeToString(digest.Sum(nil))}, nil
 }
 
-// receiveText stores a difference file up to its cap. A longer part is a violation: the builder knows the cap.
+// receiveText stores a part that is kept byte for byte, a difference file or an archive, up to its cap. A longer part
+// is a violation: the builder knows the cap.
 func (a *API) receiveText(part io.Reader, limit int64, temps *[]string) (*Upload, error) {
 	f, err := a.svc.tempFile()
 	if err != nil {

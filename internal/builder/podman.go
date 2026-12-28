@@ -60,6 +60,14 @@ type Spec struct {
 	Limits  ContainerLimits
 	// User is the numeric user and group inside the container ("1000:1000").
 	User string
+	// WorkExec lets the container run programs from /work. Only the build stage sets it: the bundlers' native modules
+	// and esbuild's binary sit in the plugin's own node_modules, which that stage unpacks into /work, and a kernel does
+	// not map a file of a noexec mount as code. Every other stage keeps /work noexec.
+	WorkExec bool
+	// Owner marks the container as the builder's own (a label): the identity of the work folder that made it. A run of
+	// the same builder after a crash finds its containers by it, and no container of another builder or of anything
+	// else is ever touched.
+	Owner string
 	// Stdout is the result stream, Stderr the log; the runner caps both at the limits.
 	Stdout io.Writer
 	Stderr io.Writer
@@ -71,12 +79,20 @@ type Runner interface {
 	Run(ctx context.Context, spec Spec) (int, error)
 }
 
+// OwnerLabel is the label that tells whose container it is.
+const OwnerLabel = "mndw.builder"
+
 // ContainerArgs is the one place that builds the arguments of `podman run`, so every container of every stage has
 // every limit. The container has no network at all (an egress socket is a mount, not a network), a read-only root,
 // one size-capped tmpfs, no capability, no new privileges, and it is removed when it ends. The image is never pulled.
 func ContainerArgs(spec Spec) []string {
 	limits := spec.Limits
 	memory := strconv.Itoa(limits.MemoryMiB) + "m"
+	work := "rw,noexec,nosuid,nodev"
+
+	if spec.WorkExec {
+		work = "rw,nosuid,nodev"
+	}
 
 	args := []string{
 		"run",
@@ -97,11 +113,15 @@ func ContainerArgs(spec Spec) []string {
 		"--timeout=" + strconv.Itoa(int(limits.Timeout.Seconds())+15),
 		"--user=" + spec.User,
 		"--workdir=/work",
-		"--tmpfs=/work:rw,noexec,nosuid,nodev,mode=1777,size=" + strconv.Itoa(limits.WorkMiB) + "m",
+		"--tmpfs=/work:" + work + ",mode=1777,size=" + strconv.Itoa(limits.WorkMiB) + "m",
 		// Some tools (pnpm 12) keep lock files in /tmp whatever TMPDIR says; a small tmpfs of its own is all they get.
 		"--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size=16m",
 		// The host's /etc/hosts holds the server's own names and addresses: the container gets an empty one.
 		"--no-hosts",
+	}
+
+	if spec.Owner != "" {
+		args = append(args, "--label="+OwnerLabel+"="+spec.Owner)
 	}
 
 	names := make([]string, 0, len(spec.Env))
@@ -139,6 +159,10 @@ type PodmanRunner struct {
 	Binary string
 	// CallTimeout is the time limit of each short call besides the run (remove, exists); zero means 30 seconds.
 	CallTimeout time.Duration
+	// Dir is the folder `podman run` starts in. When the kernel kills a container for memory, conmon leaves an empty
+	// file called "oom" in the folder it was started from, so this is a folder that is the builder's own, not wherever
+	// the builder happened to start. Empty means the folder of the builder.
+	Dir string
 }
 
 func (p *PodmanRunner) binary() string {
@@ -223,6 +247,7 @@ func (p *PodmanRunner) Run(ctx context.Context, spec Spec) (int, error) {
 
 	cmd := exec.Command(p.binary(), ContainerArgs(spec)...)
 
+	cmd.Dir = p.Dir
 	cmd.Env = environment()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -378,6 +403,28 @@ func (p *PodmanRunner) command(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// Sweep force-removes every container, running or not, that carries this owner's label, and checks that each is gone.
+// It is what a builder does before it takes a job: a container that outlived a killed builder holds up to the whole
+// memory limit for up to the time limit, beside the next job's.
+func (p *PodmanRunner) Sweep(ctx context.Context, owner string) error {
+	out, err := p.command(ctx, "ps", "--all", "--filter", "label="+OwnerLabel+"="+owner, "--format", "{{.Names}}").Output()
+	if err != nil {
+		return fmt.Errorf("podman ps: %w", err)
+	}
+
+	for _, name := range strings.Fields(string(out)) {
+		if err = p.remove(name); err != nil {
+			return err
+		}
+
+		if err = p.gone(name); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // remove force-removes a container by its name; a container that is not there is no error.
 func (p *PodmanRunner) remove(name string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), p.callTimeout())
@@ -408,6 +455,7 @@ func (p *PodmanRunner) gone(name string) error {
 	case errors.As(err, &exit) && exit.ExitCode() == 1:
 		return nil
 	default:
-		return fmt.Errorf("podman container exists: %w", err)
+		// No clear answer is no proof: a podman that hangs or fails is the likeliest moment for a container to stay.
+		return fmt.Errorf("%w: %s: podman container exists: %w", ErrLeftover, name, err)
 	}
 }

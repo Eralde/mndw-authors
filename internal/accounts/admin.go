@@ -544,19 +544,30 @@ var buildJobColumns = []string{
 	"id", "state", "source_url", "tag", "folder", "previous_job_id", "created_at", "attempts", "lease_hash",
 	"lease_expires_at", "attempt_started_at", "finished_at", "stage", "commit_sha", "error_code", "log_size",
 	"log_truncated", "snapshot_size", "snapshot_sha256", "diffed", "patch_size", "patch_truncated", "lock_size",
-	"lock_truncated",
+	"lock_truncated", "plugin_name", "plugin_version",
 }
+
+// buildArchiveColumns are the columns of the archives a build left: a target, a size and a digest of a file, no person.
+var buildArchiveColumns = []string{"job_id", "target", "size", "sha256"}
 
 var baseAccountExportOmissions = slices.Concat(accountExportOmissionRows, buildJobOmissions())
 
 func buildJobOmissions() []omittedExportField {
-	omissions := make([]omittedExportField, 0, len(buildJobColumns))
+	omissions := make([]omittedExportField, 0, len(buildJobColumns)+len(buildArchiveColumns))
 
 	for _, column := range buildJobColumns {
 		omissions = append(omissions, omittedExportField{
 			Table:  "build_jobs",
 			Field:  column,
 			Reason: "a build job holds no account; the submission that refers to it is exported with its own account",
+		})
+	}
+
+	for _, column := range buildArchiveColumns {
+		omissions = append(omissions, omittedExportField{
+			Table:  "build_archives",
+			Field:  column,
+			Reason: "an archive of a build job holds no account; the submission that refers to the job is exported with its own account",
 		})
 	}
 

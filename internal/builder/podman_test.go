@@ -89,6 +89,27 @@ func TestContainerArgsCarryEveryLimit(t *testing.T) {
 	}
 }
 
+// Only the build stage may run programs from /work, and it keeps every other restriction of the work folder.
+func TestWorkFolderIsNoExecUnlessTheStageRunsItsOwnPrograms(t *testing.T) {
+	for name, tc := range map[string]struct {
+		exec bool
+		want string
+	}{
+		"default":     {false, "--tmpfs=/work:rw,noexec,nosuid,nodev,mode=1777,size=768m"},
+		"a build run": {true, "--tmpfs=/work:rw,nosuid,nodev,mode=1777,size=768m"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec := testSpec()
+
+			spec.WorkExec = tc.exec
+
+			if args := ContainerArgs(spec); !slices.Contains(args, tc.want) {
+				t.Errorf("no %q in %v", tc.want, args)
+			}
+		})
+	}
+}
+
 func TestContainerArgsOrderIsStable(t *testing.T) {
 	first := ContainerArgs(testSpec())
 
@@ -121,6 +142,7 @@ run)
 	done
 	: >"$state/$name"
 	case $mode in
+	*-sleep) exec sleep 30 ;;
 	exit3) echo log-line >&2; printf result; exit 3 ;;
 	podman-fails) echo "no such image" >&2; exit 125 ;;
 	sleep|hang-rm) exec sleep 30 ;;
@@ -135,6 +157,7 @@ rm)
 	[ "$mode" = leftover ] || rm -f "$state/$name"
 	;;
 container)
+	case $mode in exists-hangs*) sleep 30 ;; exists-fails*) exit 125 ;; esac
 	for a in "$@"; do name=$a; done
 	[ -e "$state/$name" ] && exit 0
 	exit 1
@@ -204,7 +227,7 @@ func runWith(t *testing.T, mode string, adjust func(*Spec)) (code int, out, errO
 		adjust(&spec)
 	}
 
-	runner := &PodmanRunner{Binary: filepath.Join(fake.dir, "podman")}
+	runner := &PodmanRunner{Binary: filepath.Join(fake.dir, "podman"), CallTimeout: time.Second}
 	code, err = runner.Run(context.Background(), spec)
 
 	return code, stdout.String(), stderr.String(), fake, err
@@ -294,6 +317,28 @@ func TestPodmanRunnerNeverReportsAContainerThatStays(t *testing.T) {
 
 	if !errors.Is(err, ErrLeftover) {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A podman that gives no clear answer after a run (it hangs, or fails with its own code) is a container that may be
+// there, and the builder takes no job after it. A run that was killed ends the same way.
+func TestPodmanRunnerCountsNoAnswerAboutTheContainerAsLeftover(t *testing.T) {
+	for _, mode := range []string{"exists-hangs", "exists-fails"} {
+		t.Run(mode, func(t *testing.T) {
+			_, _, _, _, err := runWith(t, mode, nil)
+
+			if !errors.Is(err, ErrLeftover) {
+				t.Fatalf("a run after which podman gave no answer: err = %v", err)
+			}
+		})
+
+		t.Run(mode+" after a kill", func(t *testing.T) {
+			_, _, _, _, err := runWith(t, mode+"-sleep", func(s *Spec) { s.Limits.Timeout = 200 * time.Millisecond })
+
+			if !errors.Is(err, ErrLeftover) || !errors.Is(err, ErrTimeout) {
+				t.Fatalf("a killed run after which podman gave no answer: err = %v", err)
+			}
+		})
 	}
 }
 

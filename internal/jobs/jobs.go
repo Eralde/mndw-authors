@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -208,11 +209,15 @@ type Job struct {
 	PatchTruncated bool
 	LockSize       int64
 	LockTruncated  bool
+	// PluginName and PluginVersion are what the builder read from the manifest in the snapshot, the name the archives
+	// carry. They are the builder's word until the check of the archives agrees.
+	PluginName    string
+	PluginVersion string
 }
 
 const jobColumns = `id, state, source_url, tag, folder, COALESCE(previous_job_id, 0), created_at, finished_at, attempts,
 	stage, commit_sha, error_code, log_size, log_truncated, snapshot_size, snapshot_sha256, diffed, patch_size,
-	patch_truncated, lock_size, lock_truncated`
+	patch_truncated, lock_size, lock_truncated, plugin_name, plugin_version`
 
 type scanner interface {
 	Scan(dest ...any) error
@@ -229,7 +234,7 @@ func scanJob(row scanner) (Job, error) {
 
 	err := row.Scan(&j.ID, &state, &j.SourceURL, &j.Tag, &j.Folder, &j.PreviousJobID, &created, &finished, &j.Attempts,
 		&stage, &j.Commit, &code, &j.LogSize, &logTrunc, &j.SnapshotSize, &j.SnapshotSHA256, &diffed, &j.PatchSize,
-		&patchTrunc, &j.LockSize, &lockTrunc)
+		&patchTrunc, &j.LockSize, &lockTrunc, &j.PluginName, &j.PluginVersion)
 	if err != nil {
 		return Job{}, err
 	}
@@ -650,6 +655,22 @@ type Result struct {
 	Diffed         bool
 	PatchTruncated bool
 	LockTruncated  bool
+	// Archives and the name and version they were built for are required with OK and refused without it.
+	Archives      []ArchiveUpload
+	PluginName    string
+	PluginVersion string
+}
+
+// ArchiveUpload is an archive a builder sent; Target is empty for a plugin without a backend.
+type ArchiveUpload struct {
+	Target string
+	Upload *Upload
+}
+
+// resultFile is an upload and the name it is kept under in the job's folder.
+type resultFile struct {
+	up   *Upload
+	name string
 }
 
 // Finish ends a job. It checks the lease and the result; on success the uploads become the job's files and the job is
@@ -699,10 +720,13 @@ func (s *Service) Finish(ctx context.Context, id int64, token string, res Result
 			return fmt.Errorf("jobs: create the job folder: %w", err)
 		}
 
-		for _, part := range []struct {
-			up   *Upload
-			name string
-		}{{res.Snapshot, snapshotFile}, {res.Patch, patchFile}, {res.Locks, lockFile}} {
+		parts := []resultFile{{res.Snapshot, snapshotFile}, {res.Patch, patchFile}, {res.Locks, lockFile}}
+
+		for _, archive := range res.Archives {
+			parts = append(parts, resultFile{archive.Upload, archiveFile(archive.Target)})
+		}
+
+		for _, part := range parts {
 			if part.up == nil {
 				continue
 			}
@@ -741,11 +765,19 @@ func (s *Service) Finish(ctx context.Context, id int64, token string, res Result
 		_, err = tx.ExecContext(ctx, `UPDATE build_jobs
 			SET state = 'succeeded', error_code = '', finished_at = ?, lease_hash = NULL, lease_expires_at = NULL,
 				stage = '', commit_sha = ?, snapshot_size = ?, snapshot_sha256 = ?, diffed = ?, patch_size = ?,
-				patch_truncated = ?, lock_size = ?, lock_truncated = ?
+				patch_truncated = ?, lock_size = ?, lock_truncated = ?, plugin_name = ?, plugin_version = ?
 			WHERE id = ?`, s.now(), commit, res.Snapshot.Size, res.Snapshot.SHA256, btoi(res.Diffed), patchSize,
-			btoi(res.PatchTruncated), lockSize, btoi(res.LockTruncated), id)
+			btoi(res.PatchTruncated), lockSize, btoi(res.LockTruncated), res.PluginName, res.PluginVersion, id)
 		if err != nil {
 			return fmt.Errorf("jobs: record a result: %w", err)
+		}
+
+		for _, archive := range res.Archives {
+			_, err = tx.ExecContext(ctx, "INSERT INTO build_archives (job_id, target, size, sha256) VALUES (?, ?, ?, ?)",
+				id, archive.Target, archive.Upload.Size, archive.Upload.SHA256)
+			if err != nil {
+				return fmt.Errorf("jobs: record an archive: %w", err)
+			}
 		}
 
 		return nil
@@ -797,14 +829,15 @@ func syncDir(path string) error {
 // checkResult is every rule of a result that does not need the database.
 func (s *Service) checkResult(job Job, res Result) error {
 	if !res.OK {
-		if !res.Code.Valid() || res.Snapshot != nil || res.Patch != nil || res.Locks != nil {
+		if !res.Code.Valid() || res.Snapshot != nil || res.Patch != nil || res.Locks != nil || len(res.Archives) > 0 ||
+			res.PluginName != "" || res.PluginVersion != "" {
 			return ErrBadResult
 		}
 
 		return s.checkCommit(job, res.Commit, false)
 	}
 
-	if res.Code != CodeNone || res.Snapshot == nil || !validSHA256(res.Snapshot.SHA256) {
+	if res.Code != CodeNone || res.Snapshot == nil || !validSHA256(res.Snapshot.SHA256) || !validArchives(res) {
 		return ErrBadResult
 	}
 
@@ -824,6 +857,24 @@ func (s *Service) checkResult(job Job, res Result) error {
 	}
 
 	return nil
+}
+
+// validArchives says whether a successful result carries a whole set of archives for a name and a version it may
+// have: each of a size the index accepts, each with a digest, and no target twice.
+func validArchives(res Result) bool {
+	targets := make([]string, 0, len(res.Archives))
+
+	for _, archive := range res.Archives {
+		up := archive.Upload
+
+		if up == nil || up.Size < 1 || up.Size > MaxArchiveBytes || !validSHA256(up.SHA256) {
+			return false
+		}
+
+		targets = append(targets, archive.Target)
+	}
+
+	return ValidPluginName(res.PluginName) && ValidPluginVersion(res.PluginVersion) && validTargets(targets)
 }
 
 // checkCommit requires, for a successful result, one 40-hex commit that agrees with the one recorded.
@@ -866,9 +917,40 @@ const (
 	FileLog      File = logFile
 )
 
+// Archives lists the archives a succeeded job stored, in target order. A job that failed, or finished before archives
+// were kept, has none.
+func (s *Service) Archives(ctx context.Context, id int64) ([]Archive, error) {
+	rows, err := s.db.DB().QueryContext(ctx,
+		"SELECT target, size, sha256 FROM build_archives WHERE job_id = ? ORDER BY target", id)
+	if err != nil {
+		return nil, fmt.Errorf("jobs: list archives: %w", err)
+	}
+
+	defer func() { _ = rows.Close() }()
+
+	var list []Archive
+
+	for rows.Next() {
+		var a Archive
+
+		if err = rows.Scan(&a.Target, &a.Size, &a.SHA256); err != nil {
+			return nil, fmt.Errorf("jobs: read an archive: %w", err)
+		}
+
+		list = append(list, a)
+	}
+
+	if err = rows.Err(); err != nil {
+		return nil, fmt.Errorf("jobs: list archives: %w", err)
+	}
+
+	return list, nil
+}
+
 // Open opens a stored file of a job for reading. The caller closes it. The snapshot is given only for a succeeded job,
-// the differences only for a succeeded job that was diffed: a file that no such row knows (left by a crash) is never
-// given out. The log of any job is given. A file that was never written is ErrNotFound.
+// an archive only for a succeeded job with a row for it, the differences only for a succeeded job that was diffed: a
+// file that no such row knows (left by a crash) is never given out. The log of any job is given. A file that was never
+// written is ErrNotFound.
 func (s *Service) Open(ctx context.Context, id int64, file File) (*os.File, error) {
 	job, err := s.Get(ctx, id)
 	if err != nil {
@@ -886,7 +968,22 @@ func (s *Service) Open(ctx context.Context, id int64, file File) (*os.File, erro
 		}
 	case FileLog:
 	default:
-		return nil, ErrNotFound
+		target, ok := archiveTarget(file)
+
+		if !ok || job.State != StateSucceeded {
+			return nil, ErrNotFound
+		}
+
+		// Files of an attempt that did not finish stay behind: only an archive with a row is the job's.
+		stored, listErr := s.Archives(ctx, id)
+
+		if listErr != nil {
+			return nil, listErr
+		}
+
+		if !slices.ContainsFunc(stored, func(a Archive) bool { return a.Target == target }) {
+			return nil, ErrNotFound
+		}
 	}
 
 	f, err := os.Open(s.path(id, string(file)))

@@ -44,6 +44,19 @@ const (
 	CodeToolchainNotAllowed Code = "toolchain-not-allowed"
 	// CodeTimeLimit: a stage took longer than its time limit.
 	CodeTimeLimit Code = "time-limit"
+	// CodeBuildFailed: the plugin's own build (`mndw zip`) ended with an error, or the plugin has no locked CLI.
+	CodeBuildFailed Code = "build-failed"
+	// CodeBuildTimeLimit: the build ran longer than its time limit.
+	CodeBuildTimeLimit Code = "build-time-limit"
+	// CodeBuildOutOfMemory: the build used more memory than it may and the kernel stopped it.
+	CodeBuildOutOfMemory Code = "build-out-of-memory"
+	// CodeBuildNoRoom: the build filled its work folder.
+	CodeBuildNoRoom Code = "build-no-room"
+	// CodeBuildNoArchive: the build ended without leaving the archives of the expected names, or what it handed over
+	// was not a set of plain files with those names.
+	CodeBuildNoArchive Code = "build-no-archive"
+	// CodeArchivesTooLarge: an archive, or all of them together, is larger than the limit.
+	CodeArchivesTooLarge Code = "archives-too-large"
 )
 
 var failureCodes = map[Code]bool{
@@ -64,6 +77,12 @@ var failureCodes = map[Code]bool{
 	CodeDependenciesTooLarge: true,
 	CodeToolchainNotAllowed:  true,
 	CodeTimeLimit:            true,
+	CodeBuildFailed:          true,
+	CodeBuildTimeLimit:       true,
+	CodeBuildOutOfMemory:     true,
+	CodeBuildNoRoom:          true,
+	CodeBuildNoArchive:       true,
+	CodeArchivesTooLarge:     true,
 }
 
 // Valid reports whether c is a failure code of this list. A result with any other code is refused.
@@ -79,11 +98,12 @@ const (
 	StageFetching     Stage = "fetching"
 	StageDependencies Stage = "dependencies"
 	StageDiffing      Stage = "diffing"
+	StageBuilding     Stage = "building"
 )
 
 func (s Stage) valid() bool {
 	switch s {
-	case "", StageResolving, StageFetching, StageDependencies, StageDiffing:
+	case "", StageResolving, StageFetching, StageDependencies, StageDiffing, StageBuilding:
 		return true
 	}
 

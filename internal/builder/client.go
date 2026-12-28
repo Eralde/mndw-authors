@@ -12,7 +12,9 @@ import (
 	"net/http"
 	"net/textproto"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/eralde/mndw-authors/internal/jobs"
@@ -167,6 +169,7 @@ type Result struct {
 	Meta         jobs.ResultMeta
 	SnapshotPath string
 	Diff         *Diff
+	Archives     []Archive
 }
 
 // SendResult sends the result as one multipart body, streamed from the files.
@@ -219,19 +222,7 @@ func writeResult(form *multipart.Writer, res Result) error {
 	}
 
 	if res.SnapshotPath != "" {
-		f, openErr := os.Open(res.SnapshotPath)
-
-		if openErr != nil {
-			return fmt.Errorf("open the snapshot: %w", openErr)
-		}
-
-		defer func() { _ = f.Close() }()
-
-		if w, err = part("snapshot"); err != nil {
-			return err
-		}
-
-		if _, err = io.Copy(w, f); err != nil {
+		if err = sendFile(part, "snapshot", res.SnapshotPath); err != nil {
 			return err
 		}
 	}
@@ -251,7 +242,44 @@ func writeResult(form *multipart.Writer, res Result) error {
 		}
 	}
 
+	// The parts come in the service's fixed order, which is the order of the targets' names: the archive of a plugin
+	// without a backend (no target), then one per target. The order of the stream the build wrote is the author's.
+	archives := slices.Clone(res.Archives)
+
+	slices.SortFunc(archives, func(a, b Archive) int { return strings.Compare(a.Target, b.Target) })
+
+	for _, archive := range archives {
+		name := "archive"
+
+		if archive.Target != "" {
+			name += "-" + archive.Target
+		}
+
+		if err = sendFile(part, name, archive.Path); err != nil {
+			return err
+		}
+	}
+
 	return form.Close()
+}
+
+// sendFile writes a file of the job's folder as a part of the result.
+func sendFile(part func(name string) (io.Writer, error), name, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open the file of part %s: %w", name, err)
+	}
+
+	defer func() { _ = f.Close() }()
+
+	w, err := part(name)
+	if err != nil {
+		return err
+	}
+
+	_, err = io.Copy(w, f)
+
+	return err
 }
 
 // encodeJSON writes a value as JSON without turning "<", ">" and "&" into six-byte escapes: a log full of them would

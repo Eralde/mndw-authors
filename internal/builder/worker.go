@@ -11,7 +11,14 @@ import (
 	"github.com/eralde/mndw-authors/internal/jobs"
 )
 
-const maxLogPiece = 24 << 10
+const (
+	maxLogPiece = 24 << 10
+	// maxLogBuffer is what waits to be sent. The stages' own caps (see stageLog) keep a job's whole log far below it, so
+	// a stage cannot push another one's lines out; the cap only bounds the memory when calls keep failing.
+	maxLogBuffer = 1 << 20
+	// maxFlushPieces is the most pieces the end of a job sends before its result.
+	maxFlushPieces = maxLogBuffer / maxLogPiece
+)
 
 // WorkerOptions configures the loop that takes jobs.
 type WorkerOptions struct {
@@ -22,6 +29,8 @@ type WorkerOptions struct {
 	Poll time.Duration
 	// HeartbeatEvery is the time between heartbeats of a running job; zero takes a third of the lease.
 	HeartbeatEvery time.Duration
+	// ProgressTimeout is the time limit of one progress call; zero means 30 seconds.
+	ProgressTimeout time.Duration
 }
 
 // Worker takes jobs from the service one at a time and runs them.
@@ -37,6 +46,10 @@ func NewWorker(opts WorkerOptions) (*Worker, error) {
 
 	if opts.Poll <= 0 {
 		opts.Poll = 2 * time.Second
+	}
+
+	if opts.ProgressTimeout <= 0 {
+		opts.ProgressTimeout = 30 * time.Second
 	}
 
 	return &Worker{opts: opts}, nil
@@ -63,6 +76,15 @@ func (w *Worker) Run(ctx context.Context) {
 
 // RunOnce takes one job if there is one and runs it. It says whether a job was taken.
 func (w *Worker) RunOnce(ctx context.Context) (bool, error) {
+	// A container that is still there after its run holds the memory of a job: no job is taken until it is gone.
+	if err := w.opts.Builder.Ready(ctx); err != nil {
+		if ctx.Err() == nil {
+			w.opts.Logger.Error("builder: no job is taken while a container of an earlier job is still there", "err", err)
+		}
+
+		return false, nil
+	}
+
 	taken, err := w.opts.Client.Take(ctx)
 	if err != nil || taken == nil {
 		return false, err
@@ -79,6 +101,12 @@ type session struct {
 	id     int64
 	lease  string
 	cancel context.CancelCauseFunc
+	// timeout is the time limit of one progress call.
+	timeout time.Duration
+
+	// call is held from the moment a piece of the log is taken to the end of the call that carries it: the final flush
+	// waits for a heartbeat that is on its way, and no piece can reach the service after a later one.
+	call sync.Mutex
 
 	mu  sync.Mutex
 	log []byte
@@ -89,7 +117,7 @@ func (s *session) Log(text string) {
 
 	defer s.mu.Unlock()
 
-	if len(s.log) < 4*maxLogPiece {
+	if len(s.log) < maxLogBuffer {
 		s.log = append(s.log, text...)
 	}
 }
@@ -115,14 +143,55 @@ func (s *session) piece() string {
 }
 
 func (s *session) send(ctx context.Context, req jobs.ProgressRequest) error {
+	s.call.Lock()
+
+	defer s.call.Unlock()
+
+	return s.sendLocked(ctx, req)
+}
+
+// sendLocked makes one progress call with the next piece of the log. A piece whose call failed goes back to the front
+// of the buffer, so the next call carries it; a job whose lease is gone has no use for it.
+func (s *session) sendLocked(ctx context.Context, req jobs.ProgressRequest) error {
 	req.Log = s.piece()
 
-	err := s.client.Progress(ctx, s.id, s.lease, req)
-	if errors.Is(err, ErrLeaseLost) {
+	callCtx, cancel := context.WithTimeout(ctx, s.timeout)
+
+	defer cancel()
+
+	err := s.client.Progress(callCtx, s.id, s.lease, req)
+
+	switch {
+	case errors.Is(err, ErrLeaseLost):
 		s.cancel(ErrLeaseLost)
+	case err != nil:
+		s.putBack(req.Log)
 	}
 
 	return err
+}
+
+// putBack returns a piece to the front of the buffer, within the buffer's cap and at a character boundary.
+func (s *session) putBack(piece string) {
+	if piece == "" {
+		return
+	}
+
+	s.mu.Lock()
+
+	defer s.mu.Unlock()
+
+	s.log = append([]byte(piece), s.log...)
+
+	if n := len(s.log); n > maxLogBuffer {
+		n = maxLogBuffer
+
+		for n > 0 && s.log[n]&0xc0 == 0x80 {
+			n--
+		}
+
+		s.log = s.log[:n]
+	}
 }
 
 func (s *session) Stage(ctx context.Context, stage jobs.Stage) error {
@@ -142,7 +211,8 @@ func (s *session) Previous(ctx context.Context, dst io.Writer) (int64, string, e
 	return n, sum, err
 }
 
-// heartbeat sends the log and keeps the lease until ctx ends. A lease that is gone cancels the job.
+// heartbeat sends the log and keeps the lease until ctx ends: it runs until the result is sent, because the upload of
+// the result can take longer than the lease. A lease that is gone cancels the job.
 func (s *session) heartbeat(ctx context.Context, every time.Duration) {
 	ticker := time.NewTicker(every)
 
@@ -164,7 +234,7 @@ func (w *Worker) runJob(ctx context.Context, taken *jobs.TakeResponse) {
 
 	defer cancel(nil)
 
-	s := &session{client: w.opts.Client, id: taken.Job.ID, lease: taken.Lease, cancel: cancel}
+	s := &session{client: w.opts.Client, id: taken.Job.ID, lease: taken.Lease, cancel: cancel, timeout: w.opts.ProgressTimeout}
 	every := w.opts.HeartbeatEvery
 
 	if every <= 0 {
@@ -186,7 +256,7 @@ func (w *Worker) runJob(ctx context.Context, taken *jobs.TakeResponse) {
 	spec := specOf(taken)
 	out, err := w.opts.Builder.Run(jobCtx, spec, s)
 
-	// The log that is still buffered goes with the end of the stage, before the result.
+	// The log that is still buffered goes before the result; the heartbeat goes on, and the flush waits for its call.
 	s.flush(jobCtx)
 
 	meta, ok := w.outcome(out, err)
@@ -208,6 +278,7 @@ func (w *Worker) runJob(ctx context.Context, taken *jobs.TakeResponse) {
 	if ok {
 		res.SnapshotPath = out.SnapshotPath
 		res.Diff = out.Diff
+		res.Archives = out.Archives
 	}
 
 	if sendErr := w.opts.Client.SendResult(jobCtx, taken.Job.ID, taken.Lease, res); sendErr != nil && !errors.Is(sendErr, ErrLeaseLost) {
@@ -219,16 +290,20 @@ func (w *Worker) runJob(ctx context.Context, taken *jobs.TakeResponse) {
 	<-beat
 }
 
-// flush sends what is left of the log.
+// flush sends what is left of the log, after the call that is on its way.
 func (s *session) flush(ctx context.Context) {
-	for range 8 {
+	s.call.Lock()
+
+	defer s.call.Unlock()
+
+	for range maxFlushPieces {
 		s.mu.Lock()
 
 		empty := len(s.log) == 0
 
 		s.mu.Unlock()
 
-		if empty || s.send(ctx, jobs.ProgressRequest{}) != nil {
+		if empty || s.sendLocked(ctx, jobs.ProgressRequest{}) != nil {
 			return
 		}
 	}
@@ -241,7 +316,7 @@ func (w *Worker) outcome(out *Output, err error) (jobs.ResultMeta, bool) {
 
 	switch {
 	case err == nil:
-		meta := jobs.ResultMeta{OK: true, Commit: out.Commit}
+		meta := jobs.ResultMeta{OK: true, Commit: out.Commit, Name: out.PluginName, Version: out.PluginVersion}
 
 		if out.Diff != nil {
 			meta.Diffed = true

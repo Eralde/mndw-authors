@@ -153,9 +153,16 @@ func runJobCommand(ctx context.Context, settings config.Settings, args []string,
 			return commandFailure(stderr, "job show", 0, getErr.Error())
 		}
 
-		_, _ = fmt.Fprintf(stdout, "state=%s stage=%s attempts=%d commit=%s code=%s snapshot=%d sha256=%s diffed=%t patch=%d patch_truncated=%t locks=%d locks_truncated=%t log=%d\n",
+		archives, archivesErr := service.Archives(ctx, id)
+
+		if archivesErr != nil {
+			return commandFailure(stderr, "job show", 0, archivesErr.Error())
+		}
+
+		_, _ = fmt.Fprintf(stdout, "state=%s stage=%s attempts=%d commit=%s code=%s snapshot=%d sha256=%s diffed=%t patch=%d patch_truncated=%t locks=%d locks_truncated=%t log=%d plugin=%s version=%s archives=%d\n",
 			job.State, job.Stage, job.Attempts, job.Commit, job.ErrorCode, job.SnapshotSize, job.SnapshotSHA256, job.Diffed,
-			job.PatchSize, job.PatchTruncated, job.LockSize, job.LockTruncated, job.LogSize)
+			job.PatchSize, job.PatchTruncated, job.LockSize, job.LockTruncated, job.LogSize, job.PluginName, job.PluginVersion,
+			len(archives))
 	default:
 		return commandFailure(stderr, "job", 0, "unknown command")
 	}

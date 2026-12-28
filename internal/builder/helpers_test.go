@@ -328,7 +328,7 @@ func jobOf(repo *testRepo, tag, folder string) jobs.Spec {
 func failureCode(t *testing.T, b *Builder, spec jobs.Spec, rep Reporter) (jobs.Code, *Output) {
 	t.Helper()
 
-	out, err := b.Run(context.Background(), spec, rep)
+	out, err := b.run(context.Background(), spec, rep, false)
 
 	var failure *Failure
 

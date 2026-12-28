@@ -17,12 +17,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/eralde/mndw-authors/internal/builder/egress"
@@ -81,20 +84,20 @@ type Limits struct {
 	Fetch        StageLimits
 	Dependencies StageLimits
 	Diff         StageLimits
+	Build        StageLimits
 	// DependenciesBytes caps the tar of the installed dependencies.
 	DependenciesBytes int64
-	// LogBytes caps the log of one stage as the builder takes it.
-	LogBytes int64
 }
 
 // DefaultLimits are the caps unless the builder is started with others.
 var DefaultLimits = Limits{
-	Resolve:           StageLimits{Timeout: time.Minute, MemoryMiB: 256, CPUs: 1, Pids: 64, WorkMiB: 16},
-	Fetch:             StageLimits{Timeout: 5 * time.Minute, MemoryMiB: 1536, CPUs: 1, Pids: 256, WorkMiB: 768},
-	Dependencies:      StageLimits{Timeout: 5 * time.Minute, MemoryMiB: 2048, CPUs: 2, Pids: 512, WorkMiB: 1024},
-	Diff:              StageLimits{Timeout: 2 * time.Minute, MemoryMiB: 1024, CPUs: 1, Pids: 128, WorkMiB: 512},
+	Resolve:      StageLimits{Timeout: time.Minute, MemoryMiB: 256, CPUs: 1, Pids: 64, WorkMiB: 16},
+	Fetch:        StageLimits{Timeout: 5 * time.Minute, MemoryMiB: 1536, CPUs: 1, Pids: 256, WorkMiB: 768},
+	Dependencies: StageLimits{Timeout: 5 * time.Minute, MemoryMiB: 2048, CPUs: 2, Pids: 512, WorkMiB: 1024},
+	Diff:         StageLimits{Timeout: 2 * time.Minute, MemoryMiB: 1024, CPUs: 1, Pids: 128, WorkMiB: 512},
+	// The memory of the build holds the work folder too: a tmpfs is memory, so a full folder plus the programs must fit.
+	Build:             StageLimits{Timeout: 15 * time.Minute, MemoryMiB: 4096, CPUs: 2, Pids: 256, WorkMiB: 2048},
 	DependenciesBytes: 512 << 20,
-	LogBytes:          1 << 20,
 }
 
 // Options configures a builder.
@@ -124,6 +127,19 @@ type Builder struct {
 	scriptsDir string
 	// devGitConfig is the file for a development run's Git; empty otherwise.
 	devGitConfig string
+	// owner is the label of this builder's containers: the identity of its work folder.
+	owner string
+	// lock holds the work folder for this builder alone, for as long as it lives.
+	lock *os.File
+
+	mu sync.Mutex
+	// dirty is set when a container could not be shown to be gone after its run: no job is taken until it is.
+	dirty bool
+}
+
+// Sweeper is a runner that can find and remove the containers of one owner.
+type Sweeper interface {
+	Sweep(ctx context.Context, owner string) error
 }
 
 // New prepares a builder: its folders and the scripts.
@@ -159,23 +175,183 @@ func New(opts Options) (*Builder, error) {
 
 	b := &Builder{opts: opts, scriptsDir: filepath.Join(opts.WorkDir, "scripts")}
 
-	if err := removeLeftovers(opts.WorkDir, opts.SocketDir); err != nil {
+	// Two builders on one work folder would remove each other's job folders and containers: the second one refuses.
+	var err error
+
+	if b.lock, b.owner, err = lockFolder(opts.WorkDir); err != nil {
 		return nil, err
 	}
 
-	if err := writeScripts(b.scriptsDir); err != nil {
+	if err = b.sweep(context.Background()); err != nil {
+		_ = b.Close()
+
+		return nil, err
+	}
+
+	if err = removeLeftovers(opts.WorkDir, opts.SocketDir); err != nil {
+		_ = b.Close()
+
+		return nil, err
+	}
+
+	if err = writeScripts(b.scriptsDir); err != nil {
+		_ = b.Close()
+
 		return nil, err
 	}
 
 	if opts.Dev {
 		b.devGitConfig = filepath.Join(opts.WorkDir, "gitconfig-dev")
 
-		if err := os.WriteFile(b.devGitConfig, []byte(devGitConfigText), 0o644); err != nil { //nolint:gosec // read by the container's user
+		if err = os.WriteFile(b.devGitConfig, []byte(devGitConfigText), 0o644); err != nil { //nolint:gosec // read by the container's user
+			_ = b.Close()
+
 			return nil, fmt.Errorf("builder: write the development Git file: %w", err)
 		}
 	}
 
 	return b, nil
+}
+
+// Close lets go of the work folder.
+func (b *Builder) Close() error {
+	if b.lock == nil {
+		return nil
+	}
+
+	err := b.lock.Close()
+
+	b.lock = nil
+
+	return err
+}
+
+// lockFolder takes the folder's lock file, which stays held until the file is closed or the program ends, and returns
+// the identity written in it: the label of the containers of the builder that works in this folder. The identity is
+// made once, at random, and goes with the folder when it is moved or reached through a link; no path of the host is in
+// it. A file that is empty, foreign or cut short gets a new identity: the identity is written before the first
+// container of the folder exists, so a file damaged by a crash has no container to lose.
+func lockFolder(dir string) (*os.File, string, error) {
+	f, err := os.OpenFile(filepath.Join(dir, "builder.lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, "", fmt.Errorf("builder: open the lock of the work folder: %w", err)
+	}
+
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+
+		return nil, "", errors.New("builder: another builder works in this work folder")
+	}
+
+	owner, err := identityOf(f)
+	if err != nil {
+		_ = f.Close()
+
+		return nil, "", err
+	}
+
+	return f, owner, nil
+}
+
+// identityLength is the number of hexadecimal digits of an identity.
+const identityLength = 16
+
+func identityOf(f *os.File) (string, error) {
+	text, err := io.ReadAll(io.LimitReader(f, 256))
+	if err != nil {
+		return "", fmt.Errorf("builder: read the lock of the work folder: %w", err)
+	}
+
+	if id := strings.TrimSuffix(string(text), "\n"); validIdentity(id) {
+		return id, nil
+	}
+
+	raw := make([]byte, identityLength/2)
+
+	if _, err = rand.Read(raw); err != nil {
+		return "", fmt.Errorf("builder: make an identity: %w", err)
+	}
+
+	id := hex.EncodeToString(raw)
+
+	if err = f.Truncate(0); err == nil {
+		_, err = f.WriteAt([]byte(id+"\n"), 0)
+	}
+
+	if err == nil {
+		err = f.Sync()
+	}
+
+	if err != nil {
+		return "", fmt.Errorf("builder: write the identity into the lock of the work folder: %w", err)
+	}
+
+	return id, nil
+}
+
+func validIdentity(id string) bool {
+	if len(id) != identityLength {
+		return false
+	}
+
+	for _, c := range id {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+
+	return true
+}
+
+const sweepTimeLimit = 2 * time.Minute
+
+// sweep removes the containers of this builder that an earlier run left behind. A container that cannot be removed is
+// an error: starting beside it would put two builds into the memory of one.
+func (b *Builder) sweep(ctx context.Context) error {
+	sweeper, ok := b.opts.Runner.(Sweeper)
+
+	if !ok {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, sweepTimeLimit)
+
+	defer cancel()
+
+	if err := sweeper.Sweep(ctx, b.owner); err != nil {
+		return fmt.Errorf("builder: a container of an earlier run could not be removed (%w): "+
+			"remove it with podman by hand", err)
+	}
+
+	return nil
+}
+
+// Ready says whether a job may be taken. After a container that could not be shown to be gone it removes that
+// container first, and while it cannot, it says no.
+func (b *Builder) Ready(ctx context.Context) error {
+	b.mu.Lock()
+
+	defer b.mu.Unlock()
+
+	if !b.dirty {
+		return nil
+	}
+
+	if err := b.sweep(ctx); err != nil {
+		return err
+	}
+
+	b.dirty = false
+
+	return nil
+}
+
+func (b *Builder) markLeftover() {
+	b.mu.Lock()
+
+	b.dirty = true
+
+	b.mu.Unlock()
 }
 
 var (
@@ -239,6 +415,11 @@ type Output struct {
 	// DependenciesPath is the tar of the installed dependencies; the build stage unpacks it next to the snapshot.
 	DependenciesPath string
 	Diff             *Diff
+	// PluginName and PluginVersion are read from the manifest in the snapshot; Archives are what the build made, a file
+	// each in the job's folder.
+	PluginName    string
+	PluginVersion string
+	Archives      []Archive
 
 	dir string
 }
@@ -264,6 +445,11 @@ func fail(code jobs.Code) error {
 
 // Run runs the stages of one job and returns its output. The job's folder is made new and is removed on every failure.
 func (b *Builder) Run(ctx context.Context, spec jobs.Spec, rep Reporter) (*Output, error) {
+	return b.run(ctx, spec, rep, true)
+}
+
+// run is Run; a test of the stages before the build, which need no plugin to build, stops after the difference.
+func (b *Builder) run(ctx context.Context, spec jobs.Spec, rep Reporter, build bool) (*Output, error) {
 	source, err := jobs.ParseSource(spec.SourceURL, b.opts.Dev)
 	if err != nil {
 		return nil, fail(jobs.CodeSourceInvalid)
@@ -311,6 +497,14 @@ func (b *Builder) Run(ctx context.Context, spec jobs.Spec, rep Reporter) (*Outpu
 	}
 
 	if err = run.diff(ctx); err != nil {
+		return nil, err
+	}
+
+	if !build {
+		return out, nil
+	}
+
+	if err = run.build(ctx); err != nil {
 		return nil, err
 	}
 
@@ -464,10 +658,12 @@ type stage struct {
 	args   []string
 	limits StageLimits
 	hosts  []string // reachable hosts through the egress proxy; none means no relay
-	mounts []Mount
-	env    func(map[string]string)
-	stdout io.Writer
-	maxOut int64
+	// workExec lets the stage run programs from /work; only the build stage needs it.
+	workExec bool
+	mounts   []Mount
+	env      func(map[string]string)
+	stdout   io.Writer
+	maxOut   int64
 }
 
 // execute runs a stage and returns the exit code of its script and the egress counters.
@@ -509,13 +705,19 @@ func (r *jobRun) execute(ctx context.Context, st stage) (int, egress.Stats, erro
 		command = append([]string{"/mndw/builder", "relay", "--listen", relayListen, "--socket", "/mndw/egress.sock", "--"}, command...)
 	}
 
+	logw := &stageLog{rep: r.rep}
+
+	defer logw.Close()
+
 	spec := Spec{
-		Name:    "mndw-build-" + strconv.FormatInt(r.spec.ID, 10) + "-" + st.name + "-" + randomName(),
-		Image:   r.b.opts.Image,
-		Command: command,
-		Env:     env,
-		Mounts:  mounts,
-		User:    r.b.opts.User,
+		Name:     "mndw-build-" + strconv.FormatInt(r.spec.ID, 10) + "-" + st.name + "-" + randomName(),
+		Image:    r.b.opts.Image,
+		Command:  command,
+		Env:      env,
+		Mounts:   mounts,
+		User:     r.b.opts.User,
+		WorkExec: st.workExec,
+		Owner:    r.b.owner,
 		Limits: ContainerLimits{
 			Timeout:   st.limits.Timeout,
 			MemoryMiB: st.limits.MemoryMiB,
@@ -523,13 +725,18 @@ func (r *jobRun) execute(ctx context.Context, st stage) (int, egress.Stats, erro
 			Pids:      st.limits.Pids,
 			WorkMiB:   st.limits.WorkMiB,
 			MaxStdout: st.maxOut,
-			MaxStderr: r.b.opts.Limits.LogBytes,
+			// The whole log is read: the stage log keeps its beginning and its end, whatever lies between.
+			MaxStderr: math.MaxInt64,
 		},
 		Stdout: st.stdout,
-		Stderr: logWriter{rep: r.rep},
+		Stderr: logw,
 	}
 
 	code, err := r.b.opts.Runner.Run(ctx, spec)
+
+	if errors.Is(err, ErrLeftover) {
+		r.b.markLeftover()
+	}
 
 	var stats egress.Stats
 
@@ -538,17 +745,6 @@ func (r *jobRun) execute(ctx context.Context, st stage) (int, egress.Stats, erro
 	}
 
 	return code, stats, err
-}
-
-// logWriter hands what a container logs to the reporter, cleaned.
-type logWriter struct {
-	rep Reporter
-}
-
-func (l logWriter) Write(p []byte) (int, error) {
-	l.rep.Log(jobs.CleanText(string(p)))
-
-	return len(p), nil
 }
 
 // startEgress opens the proxy of one stage on a Unix socket that only this stage's container gets. The returned

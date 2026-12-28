@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -97,13 +98,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	logger := slog.New(slog.NewTextHandler(stderr, nil))
 
+	// podman is started in the work folder, so every path it is given must not depend on where the builder started.
+	absWork, err := filepath.Abs(*workDir)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "mndw-authors-builder: %v\n", err)
+
+		return 1
+	}
+
+	*workDir = absWork
+
 	b, err := builder.New(builder.Options{
 		WorkDir:   *workDir,
 		SocketDir: *socketDir,
 		Image:     *image,
 		User:      *user,
 		Dev:       *dev,
-		Runner:    &builder.PodmanRunner{Binary: *podman},
+		Runner:    &builder.PodmanRunner{Binary: *podman, Dir: *workDir},
 		Logger:    logger,
 	})
 	if err != nil {
@@ -111,6 +122,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 		return 1
 	}
+
+	defer func() { _ = b.Close() }()
 
 	worker, err := builder.NewWorker(builder.WorkerOptions{
 		Client:  builder.NewClient(*socket, token.Reveal()),

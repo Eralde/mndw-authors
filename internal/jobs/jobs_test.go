@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -135,7 +136,14 @@ func (e *env) upload(t *testing.T, content string) *Upload {
 func success(e *env, t *testing.T) Result {
 	t.Helper()
 
-	return Result{OK: true, Commit: testCommit, Snapshot: e.upload(t, "snapshot bytes")}
+	return Result{
+		OK:            true,
+		Commit:        testCommit,
+		Snapshot:      e.upload(t, "snapshot bytes"),
+		Archives:      []ArchiveUpload{{Upload: e.upload(t, "archive bytes")}},
+		PluginName:    "ping-widget",
+		PluginVersion: "1.0.0",
+	}
 }
 
 func TestEnqueueRefusesWhatABuildMayNotTake(t *testing.T) {
@@ -457,6 +465,8 @@ func TestAFailedResultKeepsItsCodeAndRefusesFiles(t *testing.T) {
 		{Code: "no-such-code"},
 		{Code: ""},
 		{Code: CodeTagNotFound, Snapshot: e.upload(t, "x")},
+		{Code: CodeBuildFailed, Archives: []ArchiveUpload{{Upload: e.upload(t, "x")}}},
+		{Code: CodeBuildFailed, PluginName: "ping-widget"},
 	} {
 		if err := e.svc.Finish(ctx, id, lease.Token, bad); !errors.Is(err, ErrBadResult) {
 			t.Errorf("a failed result with code %q must be refused: %v", bad.Code, err)
@@ -489,11 +499,26 @@ func TestASuccessfulResultMustBeComplete(t *testing.T) {
 		{"a code on a success", func(r *Result) { r.Code = CodeTagMoved }},
 		{"a patch without a previous job", func(r *Result) { r.Diffed = true }},
 		{"a digest that is not a digest", func(r *Result) { r.Snapshot.SHA256 = "abc" }},
+		{"no archive", func(r *Result) { r.Archives = nil }},
+		{"an archive with no bytes", func(r *Result) { r.Archives[0].Upload.Size = 0 }},
+		{"an archive over the cap", func(r *Result) { r.Archives[0].Upload.Size = MaxArchiveBytes + 1 }},
+		{"an archive digest that is not a digest", func(r *Result) { r.Archives[0].Upload.SHA256 = "abc" }},
+		{"an archive with no file", func(r *Result) { r.Archives[0].Upload = nil }},
+		{"an archive of a target nobody builds", func(r *Result) { r.Archives[0].Target = "armv7" }},
+		{"only one of the three targets", func(r *Result) { r.Archives[0].Target = "mips" }},
+		{"the same target twice", func(r *Result) { r.Archives = append(r.Archives, r.Archives[0]) }},
+		{"a name with a capital", func(r *Result) { r.PluginName = "Ping" }},
+		{"a name that leaves its folder", func(r *Result) { r.PluginName = "../ping" }},
+		{"a name over its length", func(r *Result) { r.PluginName = strings.Repeat("a", 65) }},
+		{"no version", func(r *Result) { r.PluginVersion = "" }},
+		{"a version with a space", func(r *Result) { r.PluginVersion = "1 0" }},
 	} {
 		res := good
 		snap := *good.Snapshot
+		archive := *good.Archives[0].Upload
 
 		res.Snapshot = &snap
+		res.Archives = []ArchiveUpload{{Upload: &archive}}
 
 		bad.mutate(&res)
 
@@ -637,16 +662,35 @@ func TestTheLogIsCleanedAndCapped(t *testing.T) {
 		t.Fatalf("terminal codes, carriage returns, bad bytes and direction marks must not survive: %q", got)
 	}
 
-	for range 10 {
-		if err := e.svc.Heartbeat(ctx, id, lease.Token, Progress{Log: strings.Repeat("line of text\n", 5)}); err != nil {
+	for i := range 10 {
+		if err := e.svc.Heartbeat(ctx, id, lease.Token, Progress{Log: fmt.Sprintf("line %d of text\n", i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	job := e.state(t, id)
+	if err := e.svc.Heartbeat(ctx, id, lease.Token, Progress{Log: strings.Repeat("filler\n", 20) + "why it failed\n"}); err != nil {
+		t.Fatal(err)
+	}
 
-	if job.LogSize > 200 || !job.LogTruncated || int64(len(read())) != job.LogSize {
+	job := e.state(t, id)
+	got := read()
+
+	if job.LogSize > 200 || !job.LogTruncated || int64(len(got)) != job.LogSize {
 		t.Fatalf("the log keeps its cap and says it was cut: size %d truncated %v", job.LogSize, job.LogTruncated)
+	}
+
+	// The end of a log is where a failure says why; the start is what goes.
+	if !strings.HasPrefix(got, logCutMarker) || !strings.HasSuffix(got, "filler\nwhy it failed\n") || strings.Contains(got, "ok\u241b") {
+		t.Fatalf("the log keeps its end behind a line that says the start is missing: %q", got)
+	}
+
+	// Another piece after the cut goes on from the end, with the marker once.
+	if err := e.svc.Heartbeat(ctx, id, lease.Token, Progress{Log: "last words\n"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got = read(); strings.Count(got, logCutMarker) != 1 || !strings.HasSuffix(got, "why it failed\nlast words\n") || int64(len(got)) > 200 {
+		t.Fatalf("a log that was cut once goes on from its end: %q", got)
 	}
 }
 
@@ -686,7 +730,7 @@ func TestFilesNeverTakeANameFromTheCaller(t *testing.T) {
 	}
 
 	entries, err := os.ReadDir(filepath.Join(e.dir, "1"))
-	if err != nil || len(entries) != 1 || entries[0].Name() != "snapshot.tar" {
+	if err != nil || len(entries) != 2 || entries[0].Name() != "archive.zip" || entries[1].Name() != "snapshot.tar" {
 		t.Fatalf("the job folder holds the fixed names only: %v %v", entries, err)
 	}
 

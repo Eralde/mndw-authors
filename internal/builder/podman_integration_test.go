@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -430,4 +431,111 @@ type staticResolver struct{ addr netip.Addr }
 
 func (s staticResolver) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
 	return []netip.Addr{s.addr}, nil
+}
+
+// startDetached starts a container the way the builder does and leaves it running, without waiting for it: the
+// `podman run` client is returned, so that a test can kill it as a killed builder would be.
+func startDetached(t *testing.T, spec Spec) *exec.Cmd {
+	t.Helper()
+
+	cmd := exec.Command("podman", ContainerArgs(spec)...)
+
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		_ = exec.Command("podman", "rm", "--force", "--ignore", "--time=0", spec.Name).Run()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+
+	deadline := time.Now().Add(20 * time.Second)
+
+	for {
+		out, _ := exec.Command("podman", "ps", "--filter", "name="+spec.Name, "--format", "{{.Names}}").Output()
+
+		if strings.TrimSpace(string(out)) == spec.Name {
+			return cmd
+		}
+
+		if time.Now().After(deadline) {
+			t.Fatalf("the container %s did not start", spec.Name)
+		}
+
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func containerRuns(name string) bool {
+	out, _ := exec.Command("podman", "ps", "--filter", "name="+name, "--format", "{{.Names}}").Output()
+
+	return strings.TrimSpace(string(out)) == name
+}
+
+// A builder that was killed leaves its container running. The next builder of the same work folder removes it before it
+// takes a job, and only its own: a container of another work folder, or one that only has a similar name, stays.
+func TestNewRemovesTheContainerOfAKilledBuilderAndNoOtherOne(t *testing.T) {
+	image := podmanImage(t)
+	dir := filepath.Join(t.TempDir(), "work")
+	otherDir := filepath.Join(t.TempDir(), "work")
+
+	own := identityIn(t, dir)
+	other := identityIn(t, otherDir)
+
+	mine := podmanSpec(image, "mndw-build-77-build-aaaaaaaa", "sleep", "120")
+	foreign := podmanSpec(image, "mndw-build-78-build-bbbbbbbb", "sleep", "120")
+	similar := podmanSpec(image, "mndw-build-79-build-cccccccc", "sleep", "120")
+
+	mine.Owner = own
+	foreign.Owner = other
+
+	killed := startDetached(t, mine)
+
+	startDetached(t, foreign)
+	startDetached(t, similar)
+
+	// The builder dies without a word: the client of `podman run` goes, the container does not.
+	if err := syscall.Kill(-killed.Process.Pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = killed.Wait()
+
+	if !containerRuns(mine.Name) {
+		t.Fatal("the container of the killed builder is gone already: the test shows nothing")
+	}
+
+	// The new builder reaches the folder through a link: the identity goes with the folder, not with the spelling of its
+	// path.
+	link := filepath.Join(t.TempDir(), "link")
+
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := New(Options{
+		WorkDir:    link,
+		Image:      image,
+		Executable: "/bin/true",
+		Runner:     &PodmanRunner{},
+		Logger:     newTestLogger(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = b.Close() }()
+
+	if containerRuns(mine.Name) {
+		t.Error("the container of the killed builder runs on beside the new builder")
+	}
+
+	for _, name := range []string{foreign.Name, similar.Name} {
+		if !containerRuns(name) {
+			t.Errorf("the container %s is not this builder's and was removed", name)
+		}
+	}
 }
