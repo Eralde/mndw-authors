@@ -70,6 +70,15 @@ var tagAgain = map[jobs.Code]bool{
 	jobs.CodeBuildNoRoom:          false,
 	jobs.CodeBuildNoArchive:       false,
 	jobs.CodeArchivesTooLarge:     false,
+	jobs.CodeCheckInvalid:         false,
+	jobs.CodeCheckError:           false,
+	jobs.CodeCheckLockfileMissing: false,
+	jobs.CodeCheckTimeLimit:       false,
+	jobs.CodeCheckArchiveInvalid:  false,
+	jobs.CodeCheckArchiveHash:     false,
+	jobs.CodeCheckNameMismatch:    false,
+	jobs.CodeCheckVersionNotNew:   false,
+	jobs.CodeCheckTagMoved:        false,
 }
 
 // stateOf reads the state from the job. The submission's outcome decides only what the job cannot say: a build that

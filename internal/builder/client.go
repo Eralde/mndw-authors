@@ -168,6 +168,7 @@ func (c *Client) Previous(ctx context.Context, id int64, lease string, dst io.Wr
 type Result struct {
 	Meta         jobs.ResultMeta
 	SnapshotPath string
+	EntryPath    string
 	Diff         *Diff
 	Archives     []Archive
 }
@@ -256,6 +257,12 @@ func writeResult(form *multipart.Writer, res Result) error {
 		}
 
 		if err = sendFile(part, name, archive.Path); err != nil {
+			return err
+		}
+	}
+
+	if res.EntryPath != "" {
+		if err = sendFile(part, "entry", res.EntryPath); err != nil {
 			return err
 		}
 	}

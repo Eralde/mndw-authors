@@ -324,7 +324,7 @@ func (f *failedWrite) Write(p []byte) (int, error) {
 
 // keepArchive writes the next member of the tar to a new file and reports its size and SHA-256.
 func keepArchive(src io.Reader, name string, size int64) (Archive, error) {
-	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := createInput(name)
 	if err != nil {
 		return Archive{}, fmt.Errorf("builder: create an archive file: %w", err)
 	}

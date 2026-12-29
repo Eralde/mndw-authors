@@ -484,6 +484,11 @@ func TestTheStoredLogOfALongBuildKeepsTheEarlierStageAndTheReason(t *testing.T) 
 func TestResultPartsOfTheArchivesGoInTheFixedOrder(t *testing.T) {
 	dir := t.TempDir()
 	res := Result{}
+	res.EntryPath = filepath.Join(dir, "entry.json")
+
+	if err := os.WriteFile(res.EntryPath, []byte(`{"version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	for _, target := range []string{"mipsel", "aarch64", "mips"} {
 		path := filepath.Join(dir, target)
@@ -515,7 +520,7 @@ func TestResultPartsOfTheArchivesGoInTheFixedOrder(t *testing.T) {
 		names = append(names, part.FormName())
 	}
 
-	if want := []string{"meta", "archive-aarch64", "archive-mips", "archive-mipsel"}; !slices.Equal(names, want) {
+	if want := []string{"meta", "archive-aarch64", "archive-mips", "archive-mipsel", "entry"}; !slices.Equal(names, want) {
 		t.Fatalf("parts: %v, want %v", names, want)
 	}
 }

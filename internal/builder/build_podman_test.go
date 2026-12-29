@@ -4,9 +4,11 @@ package builder
 
 import (
 	"archive/tar"
+	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -368,6 +370,207 @@ ln -s ../../x.zip '../x.zip' 2>/dev/null
 				t.Error("podman left a file called oom in the folder of the builder")
 			}
 		})
+	}
+}
+
+type podmanCheckProbeRunner struct {
+	runner  *PodmanRunner
+	archive string
+}
+
+func (r podmanCheckProbeRunner) Run(ctx context.Context, spec Spec) (int, error) {
+	if strings.Contains(spec.Name, "check") {
+		script := `if printf changed >>"$1" 2>/dev/null; then
+	printf 'archive input was writable\n' >&2
+	exit 20
+fi
+printf '{}\n'
+`
+		spec.Command = []string{"/bin/sh", "-c", script, "check-probe", r.archive}
+	}
+
+	return r.runner.Run(ctx, spec)
+}
+
+func TestCheckStageMountsArchiveInputsReadOnly(t *testing.T) {
+	image := buildImage(t)
+	root := t.TempDir()
+	archivePath := filepath.Join(root, "archive.zip")
+
+	if err := os.WriteFile(archivePath, []byte("checked input"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(archivePath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &PodmanRunner{Dir: filepath.Join(root, "podman")}
+
+	if err := os.MkdirAll(runner.Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := New(Options{
+		WorkDir:    filepath.Join(root, "work"),
+		Image:      image,
+		Executable: "/bin/true",
+		Runner:     podmanCheckProbeRunner{runner: runner, archive: "/mndw/in/ping-widget.zip"},
+		Logger:     newTestLogger(),
+		Limits:     DefaultLimits,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	jobDir := filepath.Join(root, "job")
+
+	if err = os.MkdirAll(jobDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	job := &jobRun{
+		b:    b,
+		spec: jobs.Spec{ID: 1},
+		rep:  &fakeReporter{},
+		dir:  jobDir,
+		out: &Output{
+			PluginName: "ping-widget",
+			Archives:   []Archive{{Path: archivePath}},
+		},
+	}
+
+	if err = job.check(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, readErr := os.ReadFile(archivePath); readErr != nil || string(got) != "checked input" {
+		t.Fatalf("the check container changed its archive input: %q, %v", got, readErr)
+	}
+}
+
+func TestBuildImageCheckStageReadsRealArchives(t *testing.T) {
+	image := buildImage(t)
+
+	for name, tc := range map[string]struct {
+		lock bool
+		data []byte
+		want jobs.Code
+	}{
+		"valid archive":    {lock: true},
+		"missing lockfile": {want: jobs.CodeCheckLockfileMissing},
+		"broken zip":       {data: []byte("not a zip"), want: jobs.CodeCheckInvalid},
+	} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			runner := &PodmanRunner{Dir: filepath.Join(root, "podman")}
+
+			if err := os.MkdirAll(runner.Dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			b, err := New(Options{
+				WorkDir:    filepath.Join(root, "work"),
+				Image:      image,
+				Executable: "/bin/true",
+				Runner:     runner,
+				Logger:     newTestLogger(),
+				Limits:     DefaultLimits,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			jobDir := filepath.Join(root, "job")
+
+			if err = os.MkdirAll(jobDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+
+			archivePath := filepath.Join(jobDir, "ping-widget.zip")
+
+			if tc.data != nil {
+				if err = os.WriteFile(archivePath, tc.data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				writeCheckArchive(t, archivePath, tc.lock)
+			}
+
+			job := &jobRun{
+				b:    b,
+				spec: jobs.Spec{ID: 1},
+				rep:  &fakeReporter{},
+				dir:  jobDir,
+				out:  &Output{PluginName: "ping-widget", Archives: []Archive{{Path: archivePath}}},
+			}
+
+			err = job.check(context.Background())
+			var failure *Failure
+
+			if tc.want == jobs.CodeNone {
+				if err != nil {
+					t.Fatalf("valid archive failed: %v", err)
+				}
+
+				entry, readErr := os.ReadFile(job.out.EntryPath)
+
+				if readErr != nil || len(entry) == 0 || !json.Valid(entry) {
+					t.Fatalf("the check stage did not produce a JSON entry: %q, %v", entry, readErr)
+				}
+			} else if !errors.As(err, &failure) || failure.Code != tc.want {
+				t.Fatalf("code = %v, want %s", err, tc.want)
+			}
+
+			if left := containerLeftovers(t); left != "" {
+				t.Fatalf("a container is left: %s", left)
+			}
+		})
+	}
+}
+
+func writeCheckArchive(t *testing.T, path string, withLock bool) {
+	t.Helper()
+
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	writer := zip.NewWriter(file)
+
+	for name, body := range map[string]string{
+		"manifest.json": `{"manifestVersion":1,"name":"ping-widget","version":"1.0.0","label":"Ping",` +
+			`"type":"widget","entry":"index.js","size":{"w":4,"h":3}}`,
+		"mndw.lock.json":     `{"lockVersion":1,"sdkVersion":"0.8.0"}`,
+		"mndw-artifact.json": `{"schemaVersion":1,"plugin":"ping-widget","entry":"index.js","staticBackends":[]}`,
+		"index.js":           "export {};",
+	} {
+		if name == "mndw.lock.json" && !withLock {
+			continue
+		}
+
+		entry, createErr := writer.Create(name)
+
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+
+		if _, writeErr := entry.Write([]byte(body)); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	}
+
+	if err = writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err = file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err = os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
 	}
 }
 

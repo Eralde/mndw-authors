@@ -354,7 +354,7 @@ func (a *API) result(w http.ResponseWriter, r *http.Request) {
 
 	limits := a.svc.limits
 	total := a.svc.snapshotInputMax() + limits.PatchBytes + limits.LockBytes + maxMetaBody + 256<<10 +
-		MaxArchives*MaxArchiveBytes
+		MaxArchives*MaxArchiveBytes + MaxEntryBytes
 
 	r.Body = http.MaxBytesReader(w, r.Body, total)
 
@@ -426,7 +426,7 @@ func (a *API) rejectResult(ctx context.Context, w http.ResponseWriter, id int64,
 	writeError(w, bad.status, bad.reason)
 }
 
-var partOrder = []string{"meta", "snapshot", "patch", "lockfiles", "archive", "archive-aarch64", "archive-mips", "archive-mipsel"}
+var partOrder = []string{"meta", "snapshot", "patch", "lockfiles", "archive", "archive-aarch64", "archive-mips", "archive-mipsel", "entry"}
 
 // readResult reads the parts in their fixed order: meta, then snapshot, patch, lockfiles and the archives, each at most
 // once. Every part name is checked against the list, never used as a file name; the files are made by the service.
@@ -512,6 +512,14 @@ func (a *API) readResult(mr *multipart.Reader, temps *[]string) (Result, error) 
 			}
 
 			res.Locks = up
+		case "entry":
+			up, upErr := a.receiveText(part, MaxEntryBytes, temps)
+
+			if upErr != nil {
+				return Result{}, upErr
+			}
+
+			res.Entry = up
 		default:
 			up, upErr := a.receiveText(part, MaxArchiveBytes, temps)
 

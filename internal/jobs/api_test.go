@@ -189,6 +189,7 @@ func okMeta() ResultMeta {
 
 // zipPart is the one archive of a plugin without a backend. The service never opens it.
 var zipPart = part{"archive", []byte("PK pretend archive")}
+var entryPart = part{"entry", []byte(`{"version":"1.0.0"}`)}
 
 func TestTheSocketRefusesACallWithoutTheWorkerToken(t *testing.T) {
 	a := newAPIEnv(t)
@@ -321,7 +322,7 @@ func TestAResultStoresTheServicesOwnCopyOfTheSnapshot(t *testing.T) {
 	// The builder's tar carries an owner and a time; what is stored does not.
 	snap := tarOf(t, entryT{name: "pkg/index.js", body: "x"}, entryT{name: "README.md", body: "y"})
 
-	resp, text := a.result(t, id, taken.Lease, meta(t, okMeta()), part{"snapshot", snap}, zipPart)
+	resp, text := a.result(t, id, taken.Lease, meta(t, okMeta()), part{"snapshot", snap}, zipPart, entryPart)
 
 	if resp.StatusCode != http.StatusOK || !strings.Contains(text, "succeeded") {
 		t.Fatalf("result: %d %s", resp.StatusCode, text)
@@ -354,7 +355,7 @@ func TestAResultStoresTheServicesOwnCopyOfTheSnapshot(t *testing.T) {
 
 	folder, _ := os.ReadDir(filepath.Join(a.dir, "1"))
 
-	if len(folder) != 2 || folder[0].Name() != "archive.zip" || folder[1].Name() != "snapshot.tar" {
+	if len(folder) != 3 || folder[0].Name() != "archive.zip" || folder[1].Name() != "entry.json" || folder[2].Name() != "snapshot.tar" {
 		t.Fatalf("the part's own file name must not be used: %v", folder)
 	}
 }
@@ -365,7 +366,7 @@ func TestAResultThatComesTwiceChangesNothing(t *testing.T) {
 	taken := a.take(t)
 	snap := tarOf(t, entryT{name: "a", body: "x"})
 
-	if resp, text := a.result(t, id, taken.Lease, meta(t, okMeta()), part{"snapshot", snap}, zipPart); resp.StatusCode != http.StatusOK {
+	if resp, text := a.result(t, id, taken.Lease, meta(t, okMeta()), part{"snapshot", snap}, zipPart, entryPart); resp.StatusCode != http.StatusOK {
 		t.Fatalf("first: %d %s", resp.StatusCode, text)
 	}
 
@@ -386,7 +387,7 @@ func TestAResultWhoseBodyEndsEarlyLeavesTheJobRunning(t *testing.T) {
 	id := a.enqueue(t)
 	taken := a.take(t)
 	snap := tarOf(t, entryT{name: "a", body: strings.Repeat("x", 600)})
-	body, contentType := multipartBody(t, meta(t, okMeta()), part{"snapshot", snap}, zipPart)
+	body, contentType := multipartBody(t, meta(t, okMeta()), part{"snapshot", snap}, zipPart, entryPart)
 	whole, _ := io.ReadAll(body)
 
 	for _, cut := range []int{len(whole) / 3, len(whole) - 20, 40} {
@@ -406,7 +407,7 @@ func TestAResultWhoseBodyEndsEarlyLeavesTheJobRunning(t *testing.T) {
 		t.Fatalf("no upload file may stay behind: %v", entries)
 	}
 
-	if resp, text := a.result(t, id, taken.Lease, meta(t, okMeta()), part{"snapshot", snap}, zipPart); resp.StatusCode != http.StatusOK {
+	if resp, text := a.result(t, id, taken.Lease, meta(t, okMeta()), part{"snapshot", snap}, zipPart, entryPart); resp.StatusCode != http.StatusOK {
 		t.Fatalf("the builder may send the whole result after a short one: %d %s", resp.StatusCode, text)
 	}
 }
@@ -474,7 +475,7 @@ func TestTheArchivesOfAPluginWithABackendAreStoredOneEachByTarget(t *testing.T) 
 	snap := tarOf(t, entryT{name: "a", body: "x"})
 
 	resp, text := a.result(t, id, taken.Lease, meta(t, okMeta()), part{"snapshot", snap},
-		part{"archive-aarch64", []byte("arm")}, part{"archive-mips", []byte("big")}, part{"archive-mipsel", []byte("little")})
+		part{"archive-aarch64", []byte("arm")}, part{"archive-mips", []byte("big")}, part{"archive-mipsel", []byte("little")}, entryPart)
 
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("result: %d %s", resp.StatusCode, text)
@@ -599,7 +600,7 @@ func TestOnlyOneResultUploadRunsAtATime(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 
-	resp, body := a.result(t, id, taken.Lease, meta(t, okMeta()), part{"snapshot", tarOf(t, entryT{name: "b", body: "y"})}, zipPart)
+	resp, body := a.result(t, id, taken.Lease, meta(t, okMeta()), part{"snapshot", tarOf(t, entryT{name: "b", body: "y"})}, zipPart, entryPart)
 
 	if resp.StatusCode != http.StatusTooManyRequests || resp.Header.Get("Retry-After") == "" {
 		t.Fatalf("a second upload: %d %s", resp.StatusCode, body)
@@ -618,6 +619,10 @@ func TestOnlyOneResultUploadRunsAtATime(t *testing.T) {
 	aw, _ := form.CreateFormField("archive")
 
 	_, _ = aw.Write(zipPart.data)
+
+	ew, _ := form.CreateFormField("entry")
+
+	_, _ = ew.Write(entryPart.data)
 
 	_ = form.Close()
 	_ = pw.Close()
@@ -641,7 +646,7 @@ func TestThePreviousSnapshotIsGivenToTheLeaseHolderOnly(t *testing.T) {
 	taken := a.take(t)
 	snap := tarOf(t, entryT{name: "a", body: "x"})
 
-	if resp, text := a.result(t, first, taken.Lease, meta(t, okMeta()), part{"snapshot", snap}, zipPart); resp.StatusCode != http.StatusOK {
+	if resp, text := a.result(t, first, taken.Lease, meta(t, okMeta()), part{"snapshot", snap}, zipPart, entryPart); resp.StatusCode != http.StatusOK {
 		t.Fatalf("%d %s", resp.StatusCode, text)
 	}
 

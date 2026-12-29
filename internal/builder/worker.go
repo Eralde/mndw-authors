@@ -279,6 +279,7 @@ func (w *Worker) runJob(ctx context.Context, taken *jobs.TakeResponse) {
 		res.SnapshotPath = out.SnapshotPath
 		res.Diff = out.Diff
 		res.Archives = out.Archives
+		res.EntryPath = out.EntryPath
 	}
 
 	if sendErr := w.opts.Client.SendResult(jobCtx, taken.Job.ID, taken.Lease, res); sendErr != nil && !errors.Is(sendErr, ErrLeaseLost) {

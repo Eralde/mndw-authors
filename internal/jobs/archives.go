@@ -13,6 +13,8 @@ const (
 	MaxArchiveBytes = 10 << 20
 	// MaxArchives is the most archives of one job: one per product target.
 	MaxArchives = 3
+	// MaxEntryBytes caps the entry printed by the pinned CLI. It contains manifests and catalog text, not archives.
+	MaxEntryBytes = 4 << 20
 
 	maxPluginName    = 64
 	maxPluginVersion = 64

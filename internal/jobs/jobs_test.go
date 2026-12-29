@@ -142,6 +142,7 @@ func success(e *env, t *testing.T) Result {
 		OK:            true,
 		Commit:        testCommit,
 		Snapshot:      e.upload(t, "snapshot bytes"),
+		Entry:         e.upload(t, `{"version":"1.0.0"}`),
 		Archives:      []ArchiveUpload{{Upload: e.upload(t, "archive bytes")}},
 		PluginName:    "ping-widget",
 		PluginVersion: "1.0.0",
@@ -534,6 +535,46 @@ func TestASuccessfulResultMustBeComplete(t *testing.T) {
 	}
 }
 
+func TestKeepCheckedArchivesKeepsTheBytesThatPassedValidation(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	id := e.enqueue(t)
+	lease := e.take(t)
+
+	if err := e.svc.Finish(ctx, id, lease.Token, success(e, t)); err != nil {
+		t.Fatal(err)
+	}
+
+	checked := []byte("the exact bytes read for checking")
+
+	if err := os.WriteFile(filepath.Join(e.dir, "1", string(ArchiveFile(""))), []byte("changed after checking"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := e.svc.KeepCheckedArchives(ctx, id, []CheckedArchive{{Bytes: checked}}); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := e.svc.Open(ctx, id, ArchiveFile(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	kept, err := io.ReadAll(f)
+	_ = f.Close()
+
+	if err != nil || string(kept) != string(checked) {
+		t.Fatalf("the retained archive is the checked data: %q, %v", kept, err)
+	}
+
+	sum := sha256.Sum256(checked)
+	archives, err := e.svc.Archives(ctx, id)
+	if err != nil || len(archives) != 1 || archives[0].Size != int64(len(checked)) ||
+		archives[0].SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("the retained archive metadata comes from the checked bytes: %+v, %v", archives, err)
+	}
+}
+
 func TestADifferenceIsRequiredWhenThereIsAPreviousSnapshot(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
@@ -732,7 +773,8 @@ func TestFilesNeverTakeANameFromTheCaller(t *testing.T) {
 	}
 
 	entries, err := os.ReadDir(filepath.Join(e.dir, "1"))
-	if err != nil || len(entries) != 2 || entries[0].Name() != "archive.zip" || entries[1].Name() != "snapshot.tar" {
+	if err != nil || len(entries) != 3 || entries[0].Name() != "archive.zip" || entries[1].Name() != "entry.json" ||
+		entries[2].Name() != "snapshot.tar" {
 		t.Fatalf("the job folder holds the fixed names only: %v %v", entries, err)
 	}
 
@@ -950,10 +992,10 @@ func TestDeleteInRemovesJobsArchivesAndFolders(t *testing.T) {
 	}
 }
 
-func TestFailureCodesAreTheTwentyThreeOfTheTable(t *testing.T) {
+func TestFailureCodesAreTheThirtyTwoOfTheTable(t *testing.T) {
 	codes := FailureCodes()
 
-	if len(codes) != 23 || !slices.IsSorted(codes) || len(slices.Compact(slices.Clone(codes))) != 23 {
+	if len(codes) != 32 || !slices.IsSorted(codes) || len(slices.Compact(slices.Clone(codes))) != 32 {
 		t.Fatalf("got %d codes: %v", len(codes), codes)
 	}
 }

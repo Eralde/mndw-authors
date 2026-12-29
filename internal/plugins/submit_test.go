@@ -182,6 +182,7 @@ func (e *submitEnv) succeed(t *testing.T, log string) {
 		OK:            true,
 		Commit:        testCommit,
 		Snapshot:      e.upload(t, "snapshot"),
+		Entry:         e.upload(t, `{}`),
 		PluginName:    "sample-widget",
 		PluginVersion: "1.0.0",
 	}
@@ -256,7 +257,10 @@ func TestSubmissionStatesFollowTheJobAndTheOutcome(t *testing.T) {
 	}
 
 	// Succeed with the lease already held: the same job moves on to built.
-	result := jobs.Result{OK: true, Commit: testCommit, Snapshot: env.upload(t, "snapshot"), PluginName: "sample-widget", PluginVersion: "1.0.0"}
+	result := jobs.Result{
+		OK: true, Commit: testCommit, Snapshot: env.upload(t, "snapshot"), Entry: env.upload(t, `{}`),
+		PluginName: "sample-widget", PluginVersion: "1.0.0",
+	}
 
 	for _, target := range jobs.ArchiveTargets {
 		result.Archives = append(result.Archives, jobs.ArchiveUpload{Target: target, Upload: env.upload(t, "archive-"+target)})

@@ -14,22 +14,24 @@ var scriptFiles embed.FS
 // Exit codes of the stage scripts. A script says why it failed with one of these and nothing else; the builder turns
 // the number into a failure code and never reads text of a container for it.
 const (
-	exitTagNotFound     = 11
-	exitTagNotCommit    = 12
-	exitTagMoved        = 13
-	exitNoRoom          = 14
-	exitUnavailable     = 21
-	exitBadArguments    = 22
-	exitLockfileMissing = 31
-	exitGoSumMissing    = 32
-	exitInstallFailed   = 41
-	exitDownloadFailed  = 42
-	exitToolchain       = 43
-	exitUnpackFailed    = 44
-	exitDiffFailed      = 45
-	exitBuildFailed     = 61
-	exitOutOfMemory     = 62
-	exitNoArchive       = 63
+	exitTagNotFound      = 11
+	exitTagNotCommit     = 12
+	exitTagMoved         = 13
+	exitNoRoom           = 14
+	exitUnavailable      = 21
+	exitBadArguments     = 22
+	exitLockfileMissing  = 31
+	exitGoSumMissing     = 32
+	exitInstallFailed    = 41
+	exitDownloadFailed   = 42
+	exitToolchain        = 43
+	exitUnpackFailed     = 44
+	exitDiffFailed       = 45
+	exitBuildFailed      = 61
+	exitOutOfMemory      = 62
+	exitNoArchive        = 63
+	exitCheckLockMissing = 71
+	exitCheckInvalid     = 72
 	// exitKilled is what a container that the kernel stopped for memory shows: 128 and SIGKILL.
 	exitKilled = 137
 )

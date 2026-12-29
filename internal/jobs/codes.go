@@ -62,6 +62,24 @@ const (
 	CodeBuildNoArchive Code = "build-no-archive"
 	// CodeArchivesTooLarge: an archive, or all of them together, is larger than the limit.
 	CodeArchivesTooLarge Code = "archives-too-large"
+	// CodeCheckInvalid: the pinned CLI could not make a repository entry from the built archives.
+	CodeCheckInvalid Code = "check-invalid"
+	// CodeCheckError: the service or its check container could not finish checking the archives.
+	CodeCheckError Code = "check-error"
+	// CodeCheckLockfileMissing: the archives do not contain the lock file the entry needs.
+	CodeCheckLockfileMissing Code = "check-lockfile-missing"
+	// CodeCheckTimeLimit: generating the entry took longer than the check stage allows.
+	CodeCheckTimeLimit Code = "check-time-limit"
+	// CodeCheckArchiveInvalid: an archive did not match the catalog entry's manifest.
+	CodeCheckArchiveInvalid Code = "check-archive-invalid"
+	// CodeCheckArchiveHash: archive bytes did not match the entry's size or SHA-256.
+	CodeCheckArchiveHash Code = "check-archive-hash"
+	// CodeCheckNameMismatch: the archive name does not match the registered plugin name.
+	CodeCheckNameMismatch Code = "check-name-mismatch"
+	// CodeCheckVersionNotNew: the version is not higher than the last waiting or approved version at its level.
+	CodeCheckVersionNotNew Code = "check-version-not-new"
+	// CodeCheckTagMoved: an earlier successful build of this tag recorded another commit.
+	CodeCheckTagMoved Code = "check-tag-moved"
 )
 
 var failureCodes = map[Code]bool{
@@ -88,6 +106,15 @@ var failureCodes = map[Code]bool{
 	CodeBuildNoRoom:          true,
 	CodeBuildNoArchive:       true,
 	CodeArchivesTooLarge:     true,
+	CodeCheckInvalid:         true,
+	CodeCheckError:           true,
+	CodeCheckLockfileMissing: true,
+	CodeCheckTimeLimit:       true,
+	CodeCheckArchiveInvalid:  true,
+	CodeCheckArchiveHash:     true,
+	CodeCheckNameMismatch:    true,
+	CodeCheckVersionNotNew:   true,
+	CodeCheckTagMoved:        true,
 }
 
 // FailureCodes lists every code a job can fail with, in alphabetical order.
@@ -109,11 +136,12 @@ const (
 	StageDependencies Stage = "dependencies"
 	StageDiffing      Stage = "diffing"
 	StageBuilding     Stage = "building"
+	StageChecking     Stage = "checking"
 )
 
 func (s Stage) valid() bool {
 	switch s {
-	case "", StageResolving, StageFetching, StageDependencies, StageDiffing, StageBuilding:
+	case "", StageResolving, StageFetching, StageDependencies, StageDiffing, StageBuilding, StageChecking:
 		return true
 	}
 

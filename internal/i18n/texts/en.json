@@ -229,5 +229,14 @@
   "submission.code.build-no-room": "The build ran out of disk space: sources, dependencies and build files may take 2 GiB together. Make them smaller, then submit a new tag.",
   "submission.code.build-no-archive": "The build finished, but an archive is missing or empty. Run `mndw zip --target all` in the plugin folder and check that it creates every archive, then submit a new tag.",
   "submission.code.archives-too-large": "An archive is larger than 10 MiB. Remove files the plugin does not need, then submit a new tag.",
+  "submission.code.check-invalid": "The service could not read the plugin's data from the archives. Check manifest.json and mndw.lock.json, fix them, and submit a new tag.",
+  "submission.code.check-error": "The service could not finish the check. The reason is not in your plugin. Submit the same tag again later.",
+  "submission.code.check-lockfile-missing": "An archive has no mndw.lock.json. `mndw zip` writes this file itself. Update @mndw/cli in the plugin, run `mndw zip --target all`, check that the file is in the archives, and submit a new tag.",
+  "submission.code.check-time-limit": "The check took longer than 2 minutes and was stopped. Submit the same tag again later. If it happens again, make the archives smaller.",
+  "submission.code.check-archive-invalid": "The archives do not agree with each other or with manifest.json: the version or the content differs. Make sure the build does not change manifest.json, then submit a new tag.",
+  "submission.code.check-archive-hash": "The archive size or SHA-256 does not match the catalog entry. Submit a new tag.",
+  "submission.code.check-name-mismatch": "manifest.json has a different plugin name from the one you registered. Correct it and submit a new tag.",
+  "submission.code.check-version-not-new": "The version in manifest.json is not higher than your last version for the same mndw version. Increase it and submit a new tag. Note: 1.0.0-rc.1 is lower than 1.0.0.",
+  "submission.code.check-tag-moved": "This tag pointed to another commit when it was built before. Create a new tag for this commit and submit it.",
   "letter.signature": "mndw plugin repository"
 }

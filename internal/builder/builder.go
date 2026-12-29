@@ -85,6 +85,8 @@ type Limits struct {
 	Dependencies StageLimits
 	Diff         StageLimits
 	Build        StageLimits
+	// Check caps the container that inspects the finished archives and writes the repository entry.
+	Check StageLimits
 	// DependenciesBytes caps the tar of the installed dependencies.
 	DependenciesBytes int64
 }
@@ -97,6 +99,7 @@ var DefaultLimits = Limits{
 	Diff:         StageLimits{Timeout: 2 * time.Minute, MemoryMiB: 1024, CPUs: 1, Pids: 128, WorkMiB: 512},
 	// The memory of the build holds the work folder too: a tmpfs is memory, so a full folder plus the programs must fit.
 	Build:             StageLimits{Timeout: 15 * time.Minute, MemoryMiB: 4096, CPUs: 2, Pids: 256, WorkMiB: 2048},
+	Check:             StageLimits{Timeout: 2 * time.Minute, MemoryMiB: 1024, CPUs: 1, Pids: 128, WorkMiB: 128},
 	DependenciesBytes: 512 << 20,
 }
 
@@ -150,6 +153,10 @@ func New(opts Options) (*Builder, error) {
 
 	if opts.Limits == (Limits{}) {
 		opts.Limits = DefaultLimits
+	}
+
+	if opts.Limits.Check == (StageLimits{}) {
+		opts.Limits.Check = DefaultLimits.Check
 	}
 
 	if opts.User == "" {
@@ -419,7 +426,9 @@ type Output struct {
 	// each in the job's folder.
 	PluginName    string
 	PluginVersion string
-	Archives      []Archive
+	// EntryPath is the catalog entry made by the pinned CLI in the isolated check stage.
+	EntryPath string
+	Archives  []Archive
 
 	dir string
 }
@@ -505,6 +514,10 @@ func (b *Builder) run(ctx context.Context, spec jobs.Spec, rep Reporter, build b
 	}
 
 	if err = run.build(ctx); err != nil {
+		return nil, err
+	}
+
+	if err = run.check(ctx); err != nil {
 		return nil, err
 	}
 

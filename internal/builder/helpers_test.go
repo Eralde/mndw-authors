@@ -115,8 +115,9 @@ func (r *testRepo) url() string {
 // hostRunner runs a stage script on the host, with git and sh of this machine, in place of a container: the
 // container's paths are mapped to folders of the test. It keeps every Spec it was given.
 type hostRunner struct {
-	t       *testing.T
-	scripts string
+	t        *testing.T
+	scripts  string
+	checkCLI string
 
 	mu    sync.Mutex
 	specs []Spec
@@ -155,6 +156,10 @@ func (h *hostRunner) Run(ctx context.Context, spec Spec) (int, error) {
 	in := scratchDir(h.t)
 
 	mapPath := func(value string) string {
+		if value == "/opt/mndw-check/mndw" {
+			return h.checkCLI
+		}
+
 		for _, m := range spec.Mounts {
 			if value == m.Target {
 				return m.Source
@@ -201,7 +206,12 @@ func (h *hostRunner) Run(ctx context.Context, spec Spec) (int, error) {
 
 	cmd := exec.CommandContext(ctx, command[0], argv...)
 
-	cmd.Env = []string{"PATH=" + h.path + string(os.PathListSeparator) + os.Getenv("PATH"), "MNDW_WORK=" + work, "MNDW_IN=" + in}
+	cmd.Env = []string{
+		"PATH=" + h.path + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"MNDW_WORK=" + work,
+		"MNDW_IN=" + in,
+		"MNDW_CHECK_CLI=" + h.checkCLI,
+	}
 
 	for name, value := range spec.Env {
 		cmd.Env = append(cmd.Env, name+"="+mapPath(value))
@@ -310,12 +320,31 @@ func newTestBuilder(t *testing.T, runner Runner, dev bool) *Builder {
 func newHost(t *testing.T) (*hostRunner, *Builder) {
 	t.Helper()
 
-	h := &hostRunner{t: t}
+	checkDir := t.TempDir()
+	checkCLI := filepath.Join(checkDir, "mndw-check")
+
+	if err := os.WriteFile(checkCLI, []byte("#!/bin/sh\nprintf '%s\\n' '{\"version\":\"1.1.2\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &hostRunner{t: t, checkCLI: checkCLI}
 	b := newTestBuilder(t, h, true)
 
 	h.scripts = b.scriptsDir
 
 	return h, b
+}
+
+func writeExecutable(t *testing.T, name, content string) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), name)
+
+	if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	return path
 }
 
 var jobCounter atomic.Int64

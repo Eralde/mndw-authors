@@ -39,6 +39,7 @@ const (
 	snapshotFile = "snapshot.tar"
 	patchFile    = "patch.diff"
 	lockFile     = "lockfiles.diff"
+	entryFile    = "entry.json"
 	logFile      = "log.txt"
 	tempFolder   = ".tmp"
 )
@@ -669,6 +670,7 @@ type Result struct {
 	Snapshot       *Upload
 	Patch          *Upload
 	Locks          *Upload
+	Entry          *Upload
 	Diffed         bool
 	PatchTruncated bool
 	LockTruncated  bool
@@ -682,6 +684,12 @@ type Result struct {
 type ArchiveUpload struct {
 	Target string
 	Upload *Upload
+}
+
+// CheckedArchive is an archive whose in-memory bytes passed the repository checks.
+type CheckedArchive struct {
+	Target string
+	Bytes  []byte
 }
 
 // resultFile is an upload and the name it is kept under in the job's folder.
@@ -737,7 +745,7 @@ func (s *Service) Finish(ctx context.Context, id int64, token string, res Result
 			return fmt.Errorf("jobs: create the job folder: %w", err)
 		}
 
-		parts := []resultFile{{res.Snapshot, snapshotFile}, {res.Patch, patchFile}, {res.Locks, lockFile}}
+		parts := []resultFile{{res.Snapshot, snapshotFile}, {res.Patch, patchFile}, {res.Locks, lockFile}, {res.Entry, entryFile}}
 
 		for _, archive := range res.Archives {
 			parts = append(parts, resultFile{archive.Upload, archiveFile(archive.Target)})
@@ -847,14 +855,15 @@ func syncDir(path string) error {
 func (s *Service) checkResult(job Job, res Result) error {
 	if !res.OK {
 		if !res.Code.Valid() || res.Snapshot != nil || res.Patch != nil || res.Locks != nil || len(res.Archives) > 0 ||
-			res.PluginName != "" || res.PluginVersion != "" {
+			res.Entry != nil || res.PluginName != "" || res.PluginVersion != "" {
 			return ErrBadResult
 		}
 
 		return s.checkCommit(job, res.Commit, false)
 	}
 
-	if res.Code != CodeNone || res.Snapshot == nil || !validSHA256(res.Snapshot.SHA256) || !validArchives(res) {
+	if res.Code != CodeNone || res.Snapshot == nil || !validSHA256(res.Snapshot.SHA256) || res.Entry == nil ||
+		res.Entry.Size < 1 || res.Entry.Size > MaxEntryBytes || !validSHA256(res.Entry.SHA256) || !validArchives(res) {
 		return ErrBadResult
 	}
 
@@ -931,6 +940,7 @@ const (
 	FileSnapshot File = snapshotFile
 	FilePatch    File = patchFile
 	FileLockDiff File = lockFile
+	FileEntry    File = entryFile
 	FileLog      File = logFile
 )
 
@@ -964,6 +974,100 @@ func (s *Service) Archives(ctx context.Context, id int64) ([]Archive, error) {
 	return list, nil
 }
 
+// KeepCheckedArchives atomically rewrites the bytes that passed validation and records sizes and hashes from those
+// bytes. The builder cannot write to the service's job folder after Finish, but an on-disk file can still change; the
+// in-memory bytes are the ones the service validated.
+func (s *Service) KeepCheckedArchives(ctx context.Context, id int64, checked []CheckedArchive) error {
+	job, err := s.Get(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	if job.State != StateSucceeded || len(checked) == 0 || len(checked) > MaxArchives {
+		return ErrBadResult
+	}
+
+	type kept struct {
+		target string
+		size   int64
+		sha    string
+	}
+
+	files := make([]kept, 0, len(checked))
+	dir := filepath.Join(s.dir, strconv.FormatInt(id, 10))
+
+	for _, archive := range checked {
+		if !slices.Contains(append([]string{""}, ArchiveTargets...), archive.Target) || len(archive.Bytes) == 0 ||
+			int64(len(archive.Bytes)) > MaxArchiveBytes || slices.ContainsFunc(files, func(file kept) bool {
+			return file.target == archive.Target
+		}) {
+			return ErrBadResult
+		}
+
+		path := filepath.Join(dir, string(ArchiveFile(archive.Target)))
+		file, createErr := os.CreateTemp(dir, ".checked-archive-")
+
+		if createErr != nil {
+			return fmt.Errorf("jobs: create a checked archive: %w", createErr)
+		}
+
+		if err = file.Chmod(0o600); err == nil {
+			_, err = file.Write(archive.Bytes)
+		}
+
+		if err == nil {
+			err = file.Sync()
+		}
+
+		closeErr := file.Close()
+
+		if err == nil {
+			err = closeErr
+		}
+
+		if err != nil {
+			_ = os.Remove(file.Name())
+
+			return fmt.Errorf("jobs: write a checked archive: %w", err)
+		}
+
+		if err = os.Rename(file.Name(), path); err != nil {
+			_ = os.Remove(file.Name())
+
+			return fmt.Errorf("jobs: keep a checked archive: %w", err)
+		}
+
+		sum := sha256.Sum256(archive.Bytes)
+		files = append(files, kept{target: archive.Target, size: int64(len(archive.Bytes)), sha: hex.EncodeToString(sum[:])})
+	}
+
+	if err = syncDir(dir); err != nil {
+		return fmt.Errorf("jobs: sync checked archives: %w", err)
+	}
+
+	return s.inTx(ctx, "checked archives", func(tx *sql.Tx) error {
+		for _, file := range files {
+			result, updateErr := tx.ExecContext(ctx,
+				"UPDATE build_archives SET size = ?, sha256 = ? WHERE job_id = ? AND target = ?",
+				file.size,
+				file.sha,
+				id,
+				file.target,
+			)
+
+			if updateErr != nil {
+				return fmt.Errorf("jobs: record checked archive bytes: %w", updateErr)
+			}
+
+			if changed, rowsErr := result.RowsAffected(); rowsErr != nil || changed != 1 {
+				return fmt.Errorf("jobs: record checked archive bytes: %w", ErrBadResult)
+			}
+		}
+
+		return nil
+	})
+}
+
 // Open opens a stored file of a job for reading. The caller closes it. The snapshot is given only for a succeeded job,
 // an archive only for a succeeded job with a row for it, the differences only for a succeeded job that was diffed: a
 // file that no such row knows (left by a crash) is never given out. The log of any job is given. A file that was never
@@ -984,6 +1088,10 @@ func (s *Service) Open(ctx context.Context, id int64, file File) (*os.File, erro
 			return nil, ErrNotFound
 		}
 	case FileLog:
+	case FileEntry:
+		if job.State != StateSucceeded {
+			return nil, ErrNotFound
+		}
 	default:
 		target, ok := archiveTarget(file)
 

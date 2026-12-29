@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -156,6 +157,11 @@ func TestBuildMakesTheArchivesOfTheCLIAndKeepsEachUnderAFixedName(t *testing.T) 
 
 			for i, target := range tc.targets {
 				got := out.Archives[i]
+				info, err := os.Stat(got.Path)
+				if err != nil || info.Mode().Perm()&0o044 != 0o044 {
+					t.Fatalf("archive input is not readable by the container's user: %s (%v, %v)", got.Path, info, err)
+				}
+
 				text := fileText(t, got.Path)
 				sum := sha256.Sum256([]byte(text))
 
@@ -200,9 +206,11 @@ func TestBuildStageHasNoNetworkAndOnlyItsOwnInputs(t *testing.T) {
 	defer func() { _ = out.Close() }()
 
 	built := 0
+	checked := 0
 
 	for _, spec := range h.calls() {
 		isBuild := stageName(spec) == "build"
+		isCheck := stageName(spec) == "check"
 
 		// The runner reads the whole log of every stage: the stage log keeps its two ends. A cap there loses the end.
 		if spec.Limits.MaxStderr < 1<<40 {
@@ -211,6 +219,32 @@ func TestBuildStageHasNoNetworkAndOnlyItsOwnInputs(t *testing.T) {
 
 		if spec.WorkExec != isBuild {
 			t.Errorf("%s: WorkExec = %v; only the build stage runs programs from /work", spec.Name, spec.WorkExec)
+		}
+
+		if isCheck {
+			checked++
+
+			if spec.Limits.Timeout != DefaultLimits.Check.Timeout || spec.Limits.MemoryMiB != DefaultLimits.Check.MemoryMiB ||
+				spec.Limits.CPUs != DefaultLimits.Check.CPUs || spec.Limits.Pids != DefaultLimits.Check.Pids ||
+				spec.Limits.WorkMiB != DefaultLimits.Check.WorkMiB || spec.Limits.MaxStdout != jobs.MaxEntryBytes {
+				t.Errorf("check limits: %+v", spec.Limits)
+			}
+
+			for _, mount := range spec.Mounts {
+				if strings.HasPrefix(mount.Target, "/mndw/in/") && mount.Writable {
+					t.Errorf("check input is writable: %+v", mount)
+				}
+			}
+
+			args := strings.Join(ContainerArgs(spec), " ")
+
+			for _, want := range []string{"--network=none", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges"} {
+				if !strings.Contains(args, want) {
+					t.Errorf("check container is missing %q", want)
+				}
+			}
+
+			continue
 		}
 
 		if !isBuild {
@@ -248,8 +282,109 @@ func TestBuildStageHasNoNetworkAndOnlyItsOwnInputs(t *testing.T) {
 		}
 	}
 
-	if built != 1 {
-		t.Fatalf("%d build stages ran", built)
+	if built != 1 || checked != 1 {
+		t.Fatalf("%d build stages and %d check stages ran", built, checked)
+	}
+}
+
+func TestCheckStageLogsItsOwnMissingLockError(t *testing.T) {
+	repo := newRepo(t)
+
+	for name, content := range goodFiles(plainPackage) {
+		repo.write(name, content)
+	}
+
+	repo.commit("one")
+	git(t, repo.dir, "tag", "v1")
+
+	h, b := newHost(t)
+	h.path = fakePnpmWithCLI(t, fakeCLI)
+	h.checkCLI = writeExecutable(t, "check-cli", "#!/bin/sh\necho 'Archive archive.zip is missing mndw.lock.json' >&2\nexit 1\n")
+	rep := &fakeReporter{}
+
+	_, err := b.Run(context.Background(), jobOf(repo, "v1", "p"), rep)
+	var failure *Failure
+
+	if !errors.As(err, &failure) || failure.Code != jobs.CodeCheckLockfileMissing {
+		t.Fatalf("check error = %v, want %s", err, jobs.CodeCheckLockfileMissing)
+	}
+
+	if !strings.Contains(rep.log.String(), "missing mndw.lock.json") {
+		t.Fatalf("the check log does not name its own lock error: %q", rep.log.String())
+	}
+}
+
+func TestCheckStageClassifiesItsExitAndRunErrors(t *testing.T) {
+	for name, tc := range map[string]struct {
+		code int
+		err  error
+		want jobs.Code
+	}{
+		"empty entry":           {0, nil, jobs.CodeCheckInvalid},
+		"time limit":            {0, ErrTimeout, jobs.CodeCheckTimeLimit},
+		"output limit":          {0, ErrOutputLimit, jobs.CodeCheckError},
+		"container start error": {0, errors.New("podman did not start"), jobs.CodeCheckError},
+		"unknown process exit":  {127, nil, jobs.CodeCheckError},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, b := newHost(t)
+			h.replace = func(context.Context, Spec) (int, error, bool) { return tc.code, tc.err, true }
+
+			dir := t.TempDir()
+			run := &jobRun{b: b, spec: jobs.Spec{ID: 1}, rep: &fakeReporter{}, dir: dir,
+				out: &Output{PluginName: "ping-widget", Archives: []Archive{{Path: filepath.Join(dir, "archive.zip")}}}}
+			err := run.check(context.Background())
+			var failure *Failure
+
+			if !errors.As(err, &failure) || failure.Code != tc.want {
+				t.Fatalf("check error = %v, want %s", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckScriptPreservesServiceExitCodes(t *testing.T) {
+	script, err := scriptFiles.ReadFile("scripts/check.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, tc := range map[string]struct {
+		cli     string
+		missing bool
+		want    int
+	}{
+		"success":                   {cli: "printf '{}\\n'\n", want: 0},
+		"invalid archive":           {cli: "exit 1\n", want: exitCheckInvalid},
+		"missing lockfile":          {cli: "echo 'missing mndw.lock.json' >&2\nexit 1\n", want: exitCheckLockMissing},
+		"permission error":          {cli: "exit 126\n", want: 126},
+		"missing CLI":               {missing: true, want: 127},
+		"process stopped by signal": {cli: "exit 137\n", want: 137},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			scriptPath := filepath.Join(dir, "check.sh")
+
+			if err = os.WriteFile(scriptPath, script, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			cli := filepath.Join(dir, "missing-cli")
+
+			if !tc.missing {
+				cli = writeExecutable(t, "check-cli", "#!/bin/sh\n"+tc.cli)
+			}
+
+			cmd := exec.Command("/bin/sh", scriptPath, "/mndw/in/archive.zip")
+			cmd.Env = append(os.Environ(), "MNDW_WORK="+dir, "MNDW_CHECK_CLI="+cli)
+
+			runErr := cmd.Run()
+			got := cmd.ProcessState.ExitCode()
+
+			if got != tc.want {
+				t.Fatalf("exit = %d, want %d (error %v)", got, tc.want, runErr)
+			}
+		})
 	}
 }
 
@@ -525,6 +660,14 @@ func TestCollectArchivesKeepsTheBytesUnderNamesOfItsOwn(t *testing.T) {
 
 	if len(got) != 2 || got[0].Target != "mips" || got[1].Target != "aarch64" {
 		t.Fatalf("archives: %+v", got)
+	}
+
+	for _, archive := range got {
+		info, statErr := os.Stat(archive.Path)
+
+		if statErr != nil || info.Mode().Perm()&0o044 != 0o044 {
+			t.Fatalf("archive is not readable by the container's user: %s (%v, %v)", archive.Path, info, statErr)
+		}
 	}
 
 	entries, _ := os.ReadDir(dir)
