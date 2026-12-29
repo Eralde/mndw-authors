@@ -164,8 +164,8 @@ func TestTheQuestionRepeatsTheRedMarksAndTheHighlightedLines(t *testing.T) {
 
 func TestApprovingDecidesOnceAndWritesWhoWhenAndTheLetter(t *testing.T) {
 	for name, age := range map[string]time.Duration{
-		"a name held for a day":   24 * time.Hour,
-		"a name held for 40 days": 40 * 24 * time.Hour,
+		"a version that waited a day":  24 * time.Hour,
+		"a version that waited a year": 365 * 24 * time.Hour,
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, webtest.WithAccount(admin))
@@ -186,7 +186,7 @@ func TestApprovingDecidesOnceAndWritesWhoWhenAndTheLetter(t *testing.T) {
 				t.Fatalf("what was written: %+v", got)
 			}
 
-			// The name is the author's for good, even when its 30 days had passed while the version waited.
+			// The name is the author's for good, however long the version waited.
 			if held := e.count(t, "SELECT COUNT(*) FROM plugin_registrations WHERE id = 1 AND approved_at IS NOT NULL"); held != 1 {
 				t.Fatal("the name of an approved plugin is not marked approved")
 			}

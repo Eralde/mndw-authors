@@ -223,11 +223,10 @@ func (s *Service) submit(ctx context.Context, accountID, pluginID int64, tag, la
 
 		plugin, err = scanPlugin(tx.QueryRowContext(
 			ctx,
-			`SELECT id, name, source_url, folder, license, created_at, approved_at
-			FROM plugin_registrations WHERE id = ? AND account_id = ? AND `+liveRows,
+			`SELECT id, name, source_url, folder, license, approved_at
+			FROM plugin_registrations WHERE id = ? AND account_id = ?`,
 			pluginID,
 			accountID,
-			s.cutoff(),
 		))
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
@@ -315,10 +314,10 @@ func previousJob(ctx context.Context, tx *sql.Tx, name string) (int64, error) {
 }
 
 // requireNoOpenSubmission refuses while the plugin has a submission that is not closed.
-func requireNoOpenSubmission(ctx context.Context, tx *sql.Tx, pluginID int64) error {
+func requireNoOpenSubmission(ctx context.Context, q queryer, pluginID int64) error {
 	var open int
 
-	if err := tx.QueryRowContext(
+	if err := q.QueryRowContext(
 		ctx,
 		"SELECT COUNT(*) FROM plugin_submissions WHERE registration_id = ? AND outcome IS NULL",
 		pluginID,
@@ -501,11 +500,10 @@ func (s *Service) cancel(ctx context.Context, accountID, pluginID, id int64) err
 	err := s.db.DB().QueryRowContext(
 		ctx,
 		`SELECT s.job_id FROM plugin_submissions s JOIN plugin_registrations ON plugin_registrations.id = s.registration_id
-		WHERE s.id = ? AND plugin_registrations.id = ? AND plugin_registrations.account_id = ? AND `+liveRows,
+		WHERE s.id = ? AND plugin_registrations.id = ? AND plugin_registrations.account_id = ?`,
 		id,
 		pluginID,
 		accountID,
-		s.cutoff(),
 	).Scan(&jobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
@@ -609,11 +607,10 @@ func (s *Service) submission(ctx context.Context, accountID, pluginID, id int64)
 		`SELECT s.id, plugin_registrations.id, s.plugin_name, s.source_url, s.folder, s.license, s.tag, s.job_id, s.created_at,
 			COALESCE(s.outcome, ''), s.check_state, s.check_code, s.closed_at, s.decision_reason
 		FROM plugin_submissions s JOIN plugin_registrations ON plugin_registrations.id = s.registration_id
-		WHERE s.id = ? AND plugin_registrations.id = ? AND plugin_registrations.account_id = ? AND `+liveRows,
+		WHERE s.id = ? AND plugin_registrations.id = ? AND plugin_registrations.account_id = ?`,
 		id,
 		pluginID,
 		accountID,
-		s.cutoff(),
 	).Scan(&sub.ID, &sub.PluginID, &sub.PluginName, &sub.SourceURL, &sub.Folder, &sub.License, &sub.Tag, &jobID, &created,
 		&outcome, &checkState, &checkCodeText, &closed, &reason)
 	if errors.Is(err, sql.ErrNoRows) {

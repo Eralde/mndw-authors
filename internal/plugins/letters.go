@@ -34,12 +34,8 @@ func (s *Service) emailOf(ctx context.Context, accountID int64) string {
 	return email.String
 }
 
-// send hands a letter to the sender after the answer; a service with no sender sends none.
+// send hands a letter to the sender after the answer.
 func (s *Service) send(ctx context.Context, kind string, accountID int64, lang, subjectKey, textKey string, args ...any) {
-	if s.letters == nil || s.catalog == nil {
-		return
-	}
-
 	// The request that made the submission may be over (a client that closes the connection at once is exactly the
 	// taken-over account the notice is for), and a letter is not the request's to cancel.
 	to := s.emailOf(context.WithoutCancel(ctx), accountID)
@@ -68,10 +64,6 @@ func (s *Service) sendSubmitted(ctx context.Context, accountID, id int64, plugin
 
 // sendEnded sends the letter of every failed submission in the list.
 func (s *Service) sendEnded(ctx context.Context, list []ended) {
-	if s.catalog == nil {
-		return
-	}
-
 	for _, e := range list {
 		if e.Outcome != outcomeFailed {
 			continue

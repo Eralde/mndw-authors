@@ -61,7 +61,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, ready fun
 			return 2
 		}
 
-		return runOperatorCommand(ctx, settings, args[commandAt:], stdout, stderr)
+		return runOperatorCommand(ctx, settings, args[commandAt:], os.Stdin, stdout, stderr)
 	}
 
 	settings, err := config.Load(args)

@@ -9,7 +9,7 @@
 {{if .Data.Plugin.ApprovedAt}}
 <p class="notice">{{.T "plugins.approved"}}</p>
 {{else if not .Data.OpenSubmission}}
-<p class="notice">{{.T "plugins.hold_until" .Data.Plugin.HoldExpiresLabel}}</p>
+<p class="notice">{{.T "plugins.held"}}</p>
 {{end}}
 <h2>{{.T "submission.new_title"}}</h2>
 {{if .Data.SubmitMessageKey}}<p class="notice" role="alert">{{if eq .Data.SubmitMessageKey "submission.daily_limit"}}{{.T .Data.SubmitMessageKey .Data.SubmissionsPerDay}}{{else}}{{.T .Data.SubmitMessageKey}}{{end}}</p>{{end}}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/eralde/mndw-authors/internal/jobs"
+	"github.com/eralde/mndw-authors/internal/mail"
 	"github.com/eralde/mndw-authors/internal/web/webtest"
 	"github.com/eralde/mndw/daemon/contracts-go/repository"
 )
@@ -326,104 +327,47 @@ func TestValidateFolderAndLicense(t *testing.T) {
 	}
 }
 
-const thirtyDays = 30 * 24 * time.Hour
+const year = 365 * 24 * time.Hour
 
-func TestRegistrationHoldEndsAfterThirtyDays(t *testing.T) {
-	cases := []struct {
-		name string
-		// observe is what happens at the end of the hold before another account tries the name.
-		observe func(t *testing.T, service *Service, id int64)
-	}{
-		{name: "by a write alone", observe: func(*testing.T, *Service, int64) {}},
-		{name: "after reading the page and the list", observe: func(t *testing.T, service *Service, id int64) {
-			if _, err := service.get(t.Context(), 1, id); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("reading at the end of the hold finds nothing, got %v", err)
-			}
-
-			if plugins, err := service.list(t.Context(), 1); err != nil || len(plugins) != 0 {
-				t.Fatalf("the list at the end of the hold is empty, got %v %v", plugins, err)
-			}
-		}},
-	}
-
-	for _, test := range cases {
-		t.Run(test.name, func(t *testing.T) {
-			env, service, _ := newPluginEnv(t)
-
-			seedPluginAccount(t, env, 2)
-
-			id, err := createPlugin(t, service, 1, "thirty-day-name")
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			plugin, err := service.get(t.Context(), 1, id)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if want := env.Clock.Now().Add(thirtyDays); !plugin.HoldExpiresAt.Equal(want) {
-				t.Fatalf("hold expiry = %s, want %s", plugin.HoldExpiresAt, want)
-			}
-
-			env.Clock.Advance(thirtyDays - time.Second)
-
-			if _, err = createPlugin(t, service, 2, "thirty-day-name"); !errors.Is(err, ErrNameTaken) {
-				t.Fatalf("name is still held a second before the end, got %v", err)
-			}
-
-			if _, err = service.get(t.Context(), 1, id); err != nil {
-				t.Fatalf("the registration is still there a second before the end: %v", err)
-			}
-
-			env.Clock.Advance(time.Second)
-			test.observe(t, service, id)
-
-			if _, err = createPlugin(t, service, 2, "thirty-day-name"); err != nil {
-				t.Fatalf("name is free at 30 days: %v", err)
-			}
-		})
-	}
-}
-
-func TestReadingAndChangingIgnoreExpiredRowsAndDeleteNothing(t *testing.T) {
+func TestANameWithoutAnApprovedVersionIsStillTheAuthorsAfterAYear(t *testing.T) {
 	env, service, _ := newPluginEnv(t)
-	id, err := createPlugin(t, service, 1, "late-plugin")
+
+	seedPluginAccount(t, env, 2)
+
+	id, err := createPlugin(t, service, 1, "year-name")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// The clock is 40 days ahead for a while and then right again: nothing may be lost.
-	env.Clock.Advance(40 * 24 * time.Hour)
+	env.Clock.Advance(year)
 
-	if resp, _ := env.Do(t, http.MethodGet, fmt.Sprintf("/plugins/%d", id), nil); resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("an expired registration is not found: %d", resp.StatusCode)
+	if resp, body := env.Do(t, http.MethodGet, fmt.Sprintf("/plugins/%d", id), nil); resp.StatusCode != http.StatusOK ||
+		!strings.Contains(body, "year-name") {
+		t.Fatalf("the page answers after a year: %d %q", resp.StatusCode, body)
 	}
 
-	if _, list := env.Do(t, http.MethodGet, "/plugins", nil); strings.Contains(list, "late-plugin") {
-		t.Fatalf("the list hides an expired registration: %q", list)
+	if _, list := env.Do(t, http.MethodGet, "/plugins", nil); !strings.Contains(list, "year-name") {
+		t.Fatalf("the list shows the name after a year: %q", list)
 	}
 
-	if err = service.update(t.Context(), 1, id, "https://other.example.org/repo", "", "MIT"); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("an expired registration cannot be changed: %v", err)
+	if err = service.update(t.Context(), 1, id, "https://other.example.org/repo", "", "MIT"); err != nil {
+		t.Fatalf("the author can still change it: %v", err)
 	}
 
-	if err = service.release(t.Context(), 1, id); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("an expired registration cannot be given back: %v", err)
+	if _, err = createPlugin(t, service, 2, "year-name"); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("nobody else can register it: %v", err)
 	}
 
-	if err = markApproved(t.Context(), service, id); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("an expired registration cannot be approved: %v", err)
+	if _, err = createPlugin(t, service, 1, "another-year-name"); err != nil {
+		t.Fatal(err)
 	}
 
-	if rowCount(t, env, "SELECT COUNT(*) FROM plugin_registrations") != 1 {
-		t.Fatal("only a registration removes expired rows, reading and changing must not")
+	if rowCount(t, env, "SELECT COUNT(*) FROM plugin_registrations WHERE id = ?", id) != 1 {
+		t.Fatal("a later registration removes no row")
 	}
 
-	env.Clock.Advance(-40 * 24 * time.Hour)
-
-	if _, err = service.get(t.Context(), 1, id); err != nil {
-		t.Fatalf("the registration is back when the clock is right again: %v", err)
+	if err = markApproved(t.Context(), service, id); err != nil {
+		t.Fatalf("the name can be approved after a year: %v", err)
 	}
 }
 
@@ -594,20 +538,44 @@ func TestRegistrationLimitIsShownOnThePage(t *testing.T) {
 		}
 	}
 
-	env.Clock.Advance(thirtyDays)
-
-	for i := 0; i < 7; i++ {
+	for i := 0; i < 3; i++ {
 		resp, body = env.PostForm(t, "/plugins", registrationValues(fmt.Sprintf("later-%d", i), "https://source.example.org/repo", "", "MIT"))
 
 		if resp.StatusCode != http.StatusSeeOther {
-			t.Fatalf("names released after 30 days no longer count, later registration %d: %d %q", i, resp.StatusCode, body)
+			t.Fatalf("an approved name takes no place, later registration %d: %d %q", i, resp.StatusCode, body)
 		}
 	}
 
 	resp, _ = env.PostForm(t, "/plugins", registrationValues("later-over", "https://source.example.org/repo", "", "MIT"))
 
 	if resp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("approved names still count: %d", resp.StatusCode)
+		t.Fatalf("ten names without an approved version are the most: %d", resp.StatusCode)
+	}
+}
+
+func TestOnlyNamesWithoutAnApprovedVersionCountAgainstTheLimit(t *testing.T) {
+	env, service, _ := newPluginEnv(t)
+
+	for i := 0; i < 50; i++ {
+		id, err := createPlugin(t, service, 1, fmt.Sprintf("approved-%d", i))
+		if err != nil {
+			t.Fatalf("an approved name takes no place, name %d: %v", i, err)
+		}
+
+		if err = markApproved(t.Context(), service, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, err := createPlugin(t, service, 1, "waiting"); err != nil {
+		t.Fatalf("a name beside fifty approved ones: %v", err)
+	}
+
+	resp, list := env.Do(t, http.MethodGet, "/plugins", nil)
+
+	if resp.StatusCode != http.StatusOK || !strings.Contains(list, "approved-49") || !strings.Contains(list, "waiting") ||
+		strings.Count(list, "<li>") != 51 {
+		t.Fatalf("the list shows every name: %d", resp.StatusCode)
 	}
 }
 
@@ -648,14 +616,15 @@ func TestPluginPagesKeepTypedValuesEscapeTextAndUseCheckedLinks(t *testing.T) {
 		t.Fatalf("plugin details must show text safely and link only the checked https address: %d %q", resp.StatusCode, body)
 	}
 
-	if strings.Count(body, `name="csrf_token"`) != 3 || !strings.Contains(body, "yours until "+env.Clock.Now().Add(thirtyDays).UTC().Format("2006-01-02 15:04 UTC")) {
-		t.Fatalf("all three forms of the page carry CSRF and the page says when the hold ends: %q", body)
+	if strings.Count(body, `name="csrf_token"`) != 3 ||
+		!strings.Contains(body, "The name is yours. Until a version is approved, an administrator may free it if another author asks for it.") {
+		t.Fatalf("all three forms of the page carry CSRF and the page says what may happen to the name: %q", body)
 	}
 
 	_, list := env.Do(t, http.MethodGet, "/plugins", nil)
 
-	if !strings.Contains(list, "yours until "+env.Clock.Now().Add(thirtyDays).UTC().Format("2006-01-02 15:04 UTC")) {
-		t.Fatalf("the list says when each hold ends: %q", list)
+	if !strings.Contains(list, "No approved version yet.") || strings.Contains(list, "yours until") {
+		t.Fatalf("the list says that no version is approved: %q", list)
 	}
 }
 
@@ -758,6 +727,27 @@ func TestStoredAddressThatFailsTheCheckIsNotALink(t *testing.T) {
 	}
 }
 
+func TestTheServiceRefusesToStartWithoutACatalogOrAWayToSendLetters(t *testing.T) {
+	env := webtest.New(t)
+
+	queue, err := jobs.New(jobs.Options{Store: env.Store, Clock: env.Clock, Logger: env.Logger, Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for name, opts := range map[string]Options{
+		"no catalog":    {Letters: func(string, int64, mail.Message) {}},
+		"no letter way": {Catalog: env.Catalog},
+		"neither":       {},
+	} {
+		opts.Store, opts.Clock, opts.Logger, opts.Jobs = env.Store, env.Clock, env.Logger, queue
+
+		if _, err = New(opts); err == nil {
+			t.Fatalf("%s: the service must not start", name)
+		}
+	}
+}
+
 func TestPluginPagesRequireASignedInAccount(t *testing.T) {
 	env := webtest.New(t)
 
@@ -766,7 +756,14 @@ func TestPluginPagesRequireASignedInAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	service, err := New(Options{Store: env.Store, Clock: env.Clock, Logger: env.Logger, Jobs: queue})
+	service, err := New(Options{
+		Store:   env.Store,
+		Clock:   env.Clock,
+		Logger:  env.Logger,
+		Jobs:    queue,
+		Catalog: env.Catalog,
+		Letters: func(string, int64, mail.Message) {},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -836,7 +833,7 @@ func TestApprovedNameCannotBeGivenBack(t *testing.T) {
 		t.Fatalf("the page must not offer to give back an approved name: %q", page)
 	}
 
-	env.Clock.Advance(2 * nameHoldLifetime)
+	env.Clock.Advance(year)
 
 	if _, err = service.get(t.Context(), 1, id); err != nil {
 		t.Fatalf("an approved name does not expire: %v", err)

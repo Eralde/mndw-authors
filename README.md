@@ -79,8 +79,9 @@ valid is not stored.
 
 ## Plugin registrations
 
-A confirmed, signed-in, unblocked account can hold up to 10 plugin names at a time. This is a cap on held names and not
-a rate: names are what an author can squat, and a cap needs no counter that a restart or a clock change could reset.
+A confirmed, signed-in, unblocked account can hold up to 10 plugin names that have no approved version. An approved
+name is for good and takes no place. This is a cap on held names and not a rate: names are what an author can squat,
+and a cap needs no counter that a restart or a clock change could reset.
 Each registration stores a name, an `https` source address, an optional folder and one SPDX license from the list on
 the form. Names follow the manifest's lowercase name syntax and are at most 64 characters. The service refuses names
 that are built in, reserved in the settings, already held by another registration, or look like one of those. Names
@@ -103,14 +104,13 @@ The config file can set `reserved_plugin_names` to a list of additional reserved
 shared mndw module.
 
 Storage and retention: a row holds the account id, the name, its folded comparison key, the address, folder, license,
-creation and update times and the approval time. A name without an approved version is held for 30 days from
-registration; the plugin page shows the exact end. The hold ends by the clock: reading and changing ignore a row
-whose 30 days have passed, and only a new registration removes such rows from the file, so no cleanup job decides when
-a name becomes free and a page read never deletes anything. Authors can change the address, folder and license at
-any time, and give a name back at once while it has no approved version and no open submission; a name with an approved version stays held.
-A blocked account keeps its rows and the hold keeps running. Deleting an account removes its unapproved rows and
-keeps its approved ones, so a published name cannot be taken by someone else. `account export` lists the rows that
-remain.
+creation and update times and the approval time. A name belongs to its author from the registration, and no clock
+ends that: it stays when versions are rejected, canceled or failed, and when nobody decides for a year. Until a version
+is approved the author can give the name back, or an operator can free it (`plugin free`, below); after the first
+approval it stays with the author for good. Authors can change the address, folder and license at any time, and give a
+name back at once while it has no approved version and no open submission.
+A blocked account keeps its rows. Deleting an account removes its unapproved rows and keeps its approved ones, so a
+published name cannot be taken by someone else. `account export` lists the rows that remain.
 
 ## Forgotten and changed passwords
 
@@ -150,10 +150,10 @@ chmod 600 "$SECRETS_FILE"
 ### Grant an administrator
 
 Run commands in a shell as the operating system user that runs the service. Root and a different user are refused.
-Set `DATA_DIR` to the running service's data folder, `ADMIN_ID` and `ACCOUNT_ID` to existing author ids, and
-`COMMAND_LOG` to an operator-owned log file. For a normal service, also set `CONFIG_FILE`, `SECRETS_FILE`, and
-`BASE_URL` to the exact values used to start it. Keep these values in the same shell for the commands below. Set the
-service flags before `admin` or `account`; they must point to the running service's database. Choose one prefix:
+Set `DATA_DIR` to the running service's data folder, `ADMIN_ID` and `ACCOUNT_ID` to existing author ids,
+`PLUGIN_NAME` to a registered plugin name, and `COMMAND_LOG` to an operator-owned log file. For a normal service,
+also set `CONFIG_FILE`, `SECRETS_FILE`, and `BASE_URL` to the exact values used to start it. Keep these values in the
+same shell for the commands below. Set the service flags before `admin`, `account` or `plugin`; they must point to the running service's database. Choose one prefix:
 
 ```sh
 # local service started with --dev --data-dir "$DATA_DIR"
@@ -212,8 +212,8 @@ mndw-authors "$@" account block "$ACCOUNT_ID" 2>> "$COMMAND_LOG"
 mndw-authors "$@" account unblock "$ACCOUNT_ID" 2>> "$COMMAND_LOG"
 ```
 
-Deletion asks the operator to type the address again. `--yes` skips that prompt. The database row, author id, display
-name and creation time stay so published plugin records can still name the author. The address, password hash,
+Deletion asks the operator to type the address again; the prompt goes to standard output. `--yes` skips that prompt.
+The database row, author id, display name and creation time stay so published plugin records can still name the author. The address, password hash,
 sessions, reset and sign-up links, account counters, unapproved plugin registrations and authenticator data are
 removed, and so are the account's submissions with their build jobs: rows, logs, snapshots and archives, also those of a
 build that is running (the builder stops at its next call). Approved plugin registrations remain to keep their names
@@ -230,6 +230,21 @@ owner. Client-only counters are not included.
 
 ```sh
 mndw-authors "$@" account export "$ACCOUNT_ID" 2>> "$COMMAND_LOG"
+```
+
+### Free a plugin name
+
+An administrator may free a name without an approved version when another author asks for it. The command refuses an
+unknown name, a name with an approved version, and a name with an open submission (reject or cancel it first). Only the
+exact name is freed: for a look-alike it prints the exact name. It asks the operator to type the plugin name again (the prompt names the account id of the holder and goes to
+standard output with the other messages); `--yes` skips that prompt. The name and the address of the account that held
+it go to standard output, so that the operator can write to the author; the status line on standard error holds the account id and the name, not the address.
+The row goes the way it goes when the author gives the name up: the closed submissions of the plugin stay with their
+build jobs and files. No author sees them any more; an administrator can still open the page of one by its address.
+Anyone can register the name at once.
+
+```sh
+mndw-authors "$@" plugin free "$PLUGIN_NAME" --yes 2>> "$COMMAND_LOG"
 ```
 
 Commands use the running service's database and never start another server. Each command writes one status line to
@@ -476,8 +491,8 @@ process behind, ignores signals, hands back links, ten thousand files, an oversi
 
 The owner of a held name enters a git tag on the plugin's page and the service queues a build of it. The page of the
 submission says where the build is (queued, fetching, building), what came out (commit, log, and for a good build the
-archives) and, for a failure, why and what to do. Nothing follows a good build yet: the check of the archives and the
-review come later, and the page says so.
+archives) and, for a failure, why and what to do. After a good build the archives are checked and then an administrator
+reviews the version; the page says where it is.
 
 - **One open submission per plugin**, decided by the database, so two requests at once cannot both pass. A submission
   is open until its build fails or the author cancels it; a good build stays open until a later step closes it or the
@@ -491,8 +506,9 @@ review come later, and the page says so.
   100 waiting jobs. A submission refused because the queue is full is not counted.
 - **Cancel** works on a queued, running or built submission. The job's lease is taken at once; the builder learns of it
   at its next call (within 30 seconds) and removes its container. A new tag can be submitted at once.
-- **The name.** An open submission holds its name past the 30 days and the name cannot be given back until it closes.
-  When it closes the 30 days still count from the registration.
+- **The name.** An open submission holds its name: it cannot be given back, and an operator cannot free it, until the
+  submission is closed (canceled, rejected or ended by a failure). A version waits until an administrator decides or the
+  author cancels; no time limit closes it.
 - **The end of a build** reaches the submission when its page is read, when the plugin is submitted again, and in a
   check every 15 seconds and at start. The closing is one statement of the database, so a submission ends once and
   sends one letter.

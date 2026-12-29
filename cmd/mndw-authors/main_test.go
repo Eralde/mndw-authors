@@ -233,7 +233,7 @@ func TestOperatorCommandsUseTheExistingServiceDatabase(t *testing.T) {
 	settings := config.Settings{DataDir: dataDir, Dev: true}
 	invoke := func(args ...string) (int, string, string) {
 		var stdout, stderr bytes.Buffer
-		code := runOperatorCommand(context.Background(), settings, args, &stdout, &stderr)
+		code := runOperatorCommand(context.Background(), settings, args, strings.NewReader(""), &stdout, &stderr)
 
 		return code, stdout.String(), stderr.String()
 	}
@@ -295,6 +295,7 @@ func TestOperatorCommandRefusesMissingDatabaseWithOneLine(t *testing.T) {
 		context.Background(),
 		config.Settings{DataDir: dataDir, Dev: true},
 		[]string{"account", "block", "nobody@example.org"},
+		strings.NewReader(""),
 		&stdout,
 		&stderr,
 	)
@@ -355,6 +356,7 @@ func TestConcurrentOperatorCommandsWaitForSQLiteWrites(t *testing.T) {
 				context.Background(),
 				config.Settings{DataDir: dataDir, Dev: true},
 				[]string{"account", "block", fmt.Sprintf("person-%d", i)},
+				strings.NewReader(""),
 				&bytes.Buffer{},
 				&stderr,
 			)

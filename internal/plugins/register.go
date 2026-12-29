@@ -20,18 +20,11 @@ import (
 )
 
 const (
-	nameHoldLifetime = 30 * 24 * time.Hour
 	maxRegistrations = 10
 
-	// openSubmission is true for a registration whose plugin has a submission in progress. Such a registration is never
-	// treated as expired and never removed: a build must not lose its name half way.
-	openSubmission = "EXISTS (SELECT 1 FROM plugin_submissions o WHERE o.registration_id = plugin_registrations.id AND o.outcome IS NULL)"
-
-	// liveRows keeps out the unapproved rows whose 30 days have passed and that no submission holds. Reading and
-	// changing use it, so a name is free by the clock whether or not a registration has removed the row yet; only
-	// create removes expired rows. The placeholder is the cutoff: now minus nameHoldLifetime. The columns carry the
-	// table's name, so a query that joins another table can use it.
-	liveRows = "(plugin_registrations.approved_at IS NOT NULL OR plugin_registrations.created_at > ? OR " + openSubmission + ")"
+	// countedNames is the one place that says which names count against the limit: the names without an approved
+	// version. An approved name is for good and nobody can take it back, so it takes no place.
+	countedNames = "SELECT COUNT(*) FROM plugin_registrations WHERE account_id = ? AND approved_at IS NULL"
 )
 
 var (
@@ -52,7 +45,7 @@ type Options struct {
 	BuildsEnabled bool
 	// SubmissionsPerDay is how many versions an account may submit in 24 hours; zero takes the default.
 	SubmissionsPerDay int
-	// Catalog, BaseURL and Letters make the letters of a submission; without a catalog or letters none is sent.
+	// Catalog, BaseURL and Letters make the letters of a submission; the catalog and Letters are required.
 	Catalog *i18n.Catalog
 	BaseURL string
 	Letters func(kind string, accountID int64, msg mail.Message)
@@ -76,22 +69,24 @@ type Service struct {
 
 // Plugin is a registration shown to its owner.
 type Plugin struct {
-	ID               int64
-	Name             string
-	SourceURL        string
-	SourceLink       string
-	Folder           string
-	License          string
-	CreatedAt        time.Time
-	ApprovedAt       *time.Time
-	HoldExpiresAt    time.Time
-	HoldExpiresLabel string
+	ID         int64
+	Name       string
+	SourceURL  string
+	SourceLink string
+	Folder     string
+	License    string
+	ApprovedAt *time.Time
 }
 
 // New builds the registration service.
 func New(opts Options) (*Service, error) {
 	if opts.Store == nil || opts.Clock == nil || opts.Logger == nil || opts.Jobs == nil {
 		return nil, errors.New("plugins: a store, clock, logger and build queue are required")
+	}
+
+	// A service without them would drop every letter of a submission without a word.
+	if opts.Catalog == nil || opts.Letters == nil {
+		return nil, errors.New("plugins: a catalog and a way to send a letter are required")
 	}
 
 	s := &Service{
@@ -121,11 +116,6 @@ func New(opts Options) (*Service, error) {
 	}
 
 	return s, nil
-}
-
-// cutoff is the creation time before which an unapproved row has expired.
-func (s *Service) cutoff() int64 {
-	return s.clock.Now().UTC().Add(-nameHoldLifetime).UnixMicro()
 }
 
 // inTx runs fn in a write transaction; the store begins every transaction as "immediate".
@@ -170,22 +160,9 @@ func (s *Service) create(ctx context.Context, accountID int64, name, sourceURL, 
 			return err
 		}
 
-		// The only place that removes expired rows.
-		if _, err := tx.ExecContext(
-			ctx,
-			"DELETE FROM plugin_registrations WHERE approved_at IS NULL AND created_at <= ? AND NOT "+openSubmission,
-			s.cutoff(),
-		); err != nil {
-			return fmt.Errorf("plugins: expire registrations: %w", err)
-		}
-
 		var count int
 
-		if err := tx.QueryRowContext(
-			ctx,
-			"SELECT COUNT(*) FROM plugin_registrations WHERE account_id = ?",
-			accountID,
-		).Scan(&count); err != nil {
+		if err := tx.QueryRowContext(ctx, countedNames, accountID).Scan(&count); err != nil {
 			return fmt.Errorf("plugins: count registrations: %w", err)
 		}
 
@@ -251,14 +228,13 @@ func (s *Service) update(ctx context.Context, accountID, id int64, sourceURL, fo
 
 		result, err := tx.ExecContext(
 			ctx,
-			"UPDATE plugin_registrations SET source_url = ?, folder = ?, license = ?, updated_at = ? WHERE id = ? AND account_id = ? AND "+liveRows,
+			"UPDATE plugin_registrations SET source_url = ?, folder = ?, license = ?, updated_at = ? WHERE id = ? AND account_id = ?",
 			sourceURL,
 			folder,
 			license,
 			s.clock.Now().UTC().UnixMicro(),
 			id,
 			accountID,
-			s.cutoff(),
 		)
 		if err != nil {
 			return fmt.Errorf("plugins: update registration: %w", err)
@@ -300,10 +276,9 @@ func (s *Service) release(ctx context.Context, accountID, id int64) error {
 
 		err = tx.QueryRowContext(
 			ctx,
-			"SELECT approved_at FROM plugin_registrations WHERE id = ? AND account_id = ? AND "+liveRows,
+			"SELECT approved_at FROM plugin_registrations WHERE id = ? AND account_id = ?",
 			id,
 			accountID,
-			s.cutoff(),
 		).Scan(&approvedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrNotFound
@@ -337,16 +312,13 @@ func (s *Service) release(ctx context.Context, accountID, id int64) error {
 }
 
 // MarkApprovedIn makes a registration's name permanent, inside the transaction of the caller that approves the version.
-// It must run before the submission is closed: a name that only an open submission holds is still live until then. An
-// expired registration is not found. The approval time is never before the creation time, which the table checks,
-// even when the clock went back.
+// The approval time is never before the creation time, which the table checks, even when the clock went back.
 func (s *Service) MarkApprovedIn(ctx context.Context, tx *sql.Tx, id int64) error {
 	result, err := tx.ExecContext(
 		ctx,
-		"UPDATE plugin_registrations SET approved_at = COALESCE(approved_at, MAX(created_at, ?)) WHERE id = ? AND "+liveRows,
+		"UPDATE plugin_registrations SET approved_at = COALESCE(approved_at, MAX(created_at, ?)) WHERE id = ?",
 		s.clock.Now().UTC().UnixMicro(),
 		id,
-		s.cutoff(),
 	)
 	if err != nil {
 		return fmt.Errorf("plugins: mark registration approved: %w", err)
@@ -367,10 +339,9 @@ func (s *Service) MarkApprovedIn(ctx context.Context, tx *sql.Tx, id int64) erro
 func (s *Service) list(ctx context.Context, accountID int64) ([]Plugin, error) {
 	rows, err := s.db.DB().QueryContext(
 		ctx,
-		`SELECT id, name, source_url, folder, license, created_at, approved_at
-		FROM plugin_registrations WHERE account_id = ? AND `+liveRows+` ORDER BY name, id`,
+		`SELECT id, name, source_url, folder, license, approved_at
+		FROM plugin_registrations WHERE account_id = ? ORDER BY name, id`,
 		accountID,
-		s.cutoff(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("plugins: read registrations: %w", err)
@@ -400,11 +371,10 @@ func (s *Service) list(ctx context.Context, accountID int64) ([]Plugin, error) {
 func (s *Service) get(ctx context.Context, accountID, id int64) (Plugin, error) {
 	plugin, err := scanPlugin(s.db.DB().QueryRowContext(
 		ctx,
-		`SELECT id, name, source_url, folder, license, created_at, approved_at
-		FROM plugin_registrations WHERE id = ? AND account_id = ? AND `+liveRows,
+		`SELECT id, name, source_url, folder, license, approved_at
+		FROM plugin_registrations WHERE id = ? AND account_id = ?`,
 		id,
 		accountID,
-		s.cutoff(),
 	))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Plugin{}, ErrNotFound
@@ -423,7 +393,6 @@ type rowScanner interface {
 
 func scanPlugin(row rowScanner) (Plugin, error) {
 	var plugin Plugin
-	var createdAt int64
 	var approvedAt sql.NullInt64
 
 	if err := row.Scan(
@@ -432,15 +401,10 @@ func scanPlugin(row rowScanner) (Plugin, error) {
 		&plugin.SourceURL,
 		&plugin.Folder,
 		&plugin.License,
-		&createdAt,
 		&approvedAt,
 	); err != nil {
 		return Plugin{}, err
 	}
-
-	plugin.CreatedAt = time.UnixMicro(createdAt).UTC()
-	plugin.HoldExpiresAt = plugin.CreatedAt.Add(nameHoldLifetime)
-	plugin.HoldExpiresLabel = plugin.HoldExpiresAt.Format("2006-01-02 15:04 UTC")
 
 	if approvedAt.Valid {
 		approved := time.UnixMicro(approvedAt.Int64).UTC()

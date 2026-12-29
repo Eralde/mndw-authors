@@ -1518,19 +1518,8 @@ func TestAnOpenSubmissionHoldsTheNameAndTheNameCannotBeGivenBack(t *testing.T) {
 	plugin := env.register(t, 1, "sample-widget")
 	id := env.submit(t, 1, plugin, "v1")
 
-	env.Clock.Advance(nameHoldLifetime + 24*time.Hour)
-
-	// A registration made later removes expired rows; this one is held.
-	if _, err := createPlugin(t, env.svc, 2, "other-widget"); err != nil {
-		t.Fatal(err)
-	}
-
-	if got := rowCount(t, env.Env, "SELECT COUNT(*) FROM plugin_registrations WHERE id = ?", plugin); got != 1 {
-		t.Fatal("a registration with an open submission is not removed")
-	}
-
 	if _, err := env.svc.get(t.Context(), 1, plugin); err != nil {
-		t.Fatalf("it is still readable: %v", err)
+		t.Fatalf("it is readable: %v", err)
 	}
 
 	if err := env.svc.release(t.Context(), 1, plugin); !errors.Is(err, ErrSubmissionOpen) {
@@ -1543,19 +1532,79 @@ func TestAnOpenSubmissionHoldsTheNameAndTheNameCannotBeGivenBack(t *testing.T) {
 		t.Fatalf("the page says why: %d", resp.StatusCode)
 	}
 
-	// The build ends: the thirty days count again, and they are over.
+	// The build ends: the name stays with the author, and so does the submission.
 	env.fail(t, jobs.CodeBuildFailed, "")
 
 	if err := env.svc.Settle(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := env.svc.get(t.Context(), 1, plugin); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("after the build the expired name is free: %v", err)
+	if _, err := env.svc.get(t.Context(), 1, plugin); err != nil {
+		t.Fatalf("after the build the name is still the author's: %v", err)
 	}
 
-	if _, err := env.svc.submission(t.Context(), 1, plugin, id); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("and its submissions are shown to nobody: %v", err)
+	if _, err := env.svc.submission(t.Context(), 1, plugin, id); err != nil {
+		t.Fatalf("and so is its submission: %v", err)
+	}
+}
+
+// Whatever happened to the versions, a name that no version has been approved for stays with its author, however much
+// time passes, and nobody else can register it.
+func TestANameStaysWithItsAuthorAfterAYearWhateverBecameOfItsVersions(t *testing.T) {
+	ends := map[string]func(env *submitEnv, plugin int64){
+		"rejected": func(env *submitEnv, plugin int64) {
+			env.decide(t, env.waiting(t, plugin), "rejected", "no")
+		},
+		"canceled": func(env *submitEnv, plugin int64) {
+			if err := env.svc.cancel(t.Context(), 1, plugin, env.waiting(t, plugin)); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"build failed": func(env *submitEnv, plugin int64) {
+			env.submit(t, 1, plugin, "v1")
+			env.fail(t, jobs.CodeBuildFailed, "")
+
+			if err := env.svc.Settle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"waiting for a decision": func(env *submitEnv, plugin int64) {
+			env.waiting(t, plugin)
+		},
+	}
+
+	for name, end := range ends {
+		t.Run(name, func(t *testing.T) {
+			env := newSubmitEnv(t)
+			plugin := env.register(t, 1, "sample-widget")
+
+			end(env, plugin)
+			env.Clock.Advance(365 * 24 * time.Hour)
+
+			if _, err := env.svc.get(t.Context(), 1, plugin); err != nil {
+				t.Fatalf("the author still has the name: %v", err)
+			}
+
+			if resp, _ := env.Do(t, http.MethodGet, fmt.Sprintf("/plugins/%d", plugin), nil); resp.StatusCode != http.StatusOK {
+				t.Fatalf("the page answers: %d", resp.StatusCode)
+			}
+
+			if _, list := env.Do(t, http.MethodGet, "/plugins", nil); !strings.Contains(list, "sample-widget") {
+				t.Fatalf("the list shows it: %q", list)
+			}
+
+			if _, err := createPlugin(t, env.svc, 2, "sample-widget"); !errors.Is(err, ErrNameTaken) {
+				t.Fatalf("nobody else can register it: %v", err)
+			}
+
+			if _, err := createPlugin(t, env.svc, 2, "other-widget"); err != nil {
+				t.Fatal(err)
+			}
+
+			if rowCount(t, env.Env, "SELECT COUNT(*) FROM plugin_registrations WHERE id = ?", plugin) != 1 {
+				t.Fatal("a registration of another name removes nothing")
+			}
+		})
 	}
 }
 
@@ -2025,6 +2074,21 @@ func TestCommitLinksOnlyForTheKnownHosts(t *testing.T) {
 	}
 }
 
+// waiting submits a version and takes it as far as the administrator's queue.
+func (e *submitEnv) waiting(t *testing.T, plugin int64) int64 {
+	t.Helper()
+
+	id := e.submit(t, 1, plugin, "v1.0.0")
+
+	e.succeed(t, "")
+
+	if err := e.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	return id
+}
+
 // decide is what the review package writes when an administrator decides; the rules of the decision are tested there.
 func (e *submitEnv) decide(t *testing.T, id int64, outcome, reason string) {
 	t.Helper()
@@ -2158,5 +2222,41 @@ func TestARejectedVersionCanBeSentAgainWithANewTagButTheOldTagKeepsItsCommit(t *
 
 	if got := env.state(t, 1, plugin, third); got.State != StateCheckFailed || got.Code != jobs.CodeCheckTagMoved {
 		t.Fatalf("a rejected tag keeps its commit: %+v", got)
+	}
+}
+
+// Nothing closes a waiting version by time, and nothing asks for the age of a registration: after a year the version
+// still waits, the author can cancel it and send another, and a name with nothing open can be given back.
+func TestAfterAYearAWaitingVersionStillWaitsAndEveryActionOfTheAuthorWorks(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.waiting(t, plugin)
+
+	env.Clock.Advance(365 * 24 * time.Hour)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateWaitingReview {
+		t.Fatalf("a version nobody decided on is not closed by time: %+v", got)
+	}
+
+	if err := env.svc.cancel(t.Context(), 1, plugin, id); err != nil {
+		t.Fatalf("the author can cancel after a year: %v", err)
+	}
+
+	second := env.submit(t, 1, plugin, "v2.0.0")
+
+	if got := env.state(t, 1, plugin, second); !got.State.Open() {
+		t.Fatalf("the author can send a version after a year: %+v", got)
+	}
+
+	other := env.register(t, 1, "other-widget")
+
+	env.Clock.Advance(365 * 24 * time.Hour)
+
+	if err := env.svc.release(t.Context(), 1, other); err != nil {
+		t.Fatalf("the author can give a name back after a year: %v", err)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -26,6 +25,10 @@ func commandStart(args []string) int {
 			return i
 		}
 
+		if args[i] == "plugin" && args[i+1] == "free" {
+			return i
+		}
+
 		if args[i] == "account" && (args[i+1] == "block" || args[i+1] == "unblock" || args[i+1] == "delete" || args[i+1] == "export") {
 			return i
 		}
@@ -34,13 +37,17 @@ func commandStart(args []string) int {
 	return -1
 }
 
-func runOperatorCommand(ctx context.Context, settings config.Settings, args []string, stdout, stderr io.Writer) int {
+func runOperatorCommand(ctx context.Context, settings config.Settings, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if args[0] == "job" {
 		return runJobCommand(ctx, settings, args, stdout, stderr)
 	}
 
 	if settings.DataDir == "" {
 		return commandFailure(stderr, "server command", 0, "--data-dir is required; commands never create a database")
+	}
+
+	if args[0] == "plugin" {
+		return runPluginCommand(ctx, settings, args, stdin, stdout, stderr)
 	}
 
 	if len(args) < 3 {
@@ -123,7 +130,7 @@ func runOperatorCommand(ctx context.Context, settings config.Settings, args []st
 				return commandFailure(stderr, command, accountID, emailErr.Error())
 			}
 
-			if !confirmAccountDeletion(os.Stdin, stderr, email) {
+			if !confirmAccountDeletion(stdin, stdout, email) {
 				return commandFailure(stderr, command, accountID, "address did not match; account was not deleted")
 			}
 		}

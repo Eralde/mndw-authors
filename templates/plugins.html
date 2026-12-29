@@ -4,7 +4,7 @@
 <ul>
 {{range .Data.Plugins}}
 <li><a href="/plugins/{{.ID}}">{{.Name}}</a> — {{.License}}
-{{if .ApprovedAt}}<span>{{$.T "plugins.approved"}}</span>{{else}}<span>{{$.T "plugins.hold_until" .HoldExpiresLabel}}</span>{{end}}</li>
+{{if .ApprovedAt}}<span>{{$.T "plugins.approved"}}</span>{{else}}<span>{{$.T "plugins.not_approved"}}</span>{{end}}</li>
 {{end}}
 </ul>
 {{else}}

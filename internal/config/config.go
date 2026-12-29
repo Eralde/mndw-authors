@@ -142,7 +142,7 @@ func Usage() string {
 
 	out.WriteString("Usage: mndw-authors [flags]\n\nFlags override the config file; secrets come from the secrets file only.\n\n")
 	fs.PrintDefaults()
-	out.WriteString("\nOperator commands: admin grant, admin revoke, admin reset-totp, account block, account unblock, account delete, account export, job enqueue, job show.\n")
+	out.WriteString("\nOperator commands: admin grant, admin revoke, admin reset-totp, account block, account unblock, account delete, account export, plugin free, job enqueue, job show.\n")
 
 	return out.String()
 }
