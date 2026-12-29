@@ -1,4 +1,6 @@
 {{define "content"}}<h1>{{.Title}}</h1>
 <p>{{.Data.Name}}</p>
-<p>{{.T "admin.empty"}}</p>
+<ul>
+<li><a href="/admin/submissions">{{.T "admin.queue_link"}}</a></li>
+</ul>
 {{end}}

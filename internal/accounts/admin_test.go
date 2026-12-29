@@ -195,7 +195,7 @@ func TestAdminEnrollmentIsOutOfBandThenTOTPOpensANewSession(t *testing.T) {
 		t.Fatalf("a current code must activate the secret and rotate the session: %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 
-	if _, body = env.Do(t, http.MethodGet, "/admin", nil, "Cookie", withCookie(verifiedCookie)); !strings.Contains(body, "Admin Person") || !strings.Contains(body, "Nothing here yet.") || strings.Contains(body, "otpauth://") {
+	if _, body = env.Do(t, http.MethodGet, "/admin", nil, "Cookie", withCookie(verifiedCookie)); !strings.Contains(body, "Admin Person") || !strings.Contains(body, "Versions waiting for review") || strings.Contains(body, "otpauth://") {
 		t.Errorf("the gated page must show only the account name and empty state: %q", body)
 	}
 

@@ -5,6 +5,7 @@
   --muted: #5f6368;
   --link: #0b57d0;
   --error: #b3261e;
+  --danger-background: #fdecea;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -14,6 +15,7 @@
     --muted: #a0a4a8;
     --link: #8ab4f8;
     --error: #f2b8b5;
+    --danger-background: #3b2220;
   }
 }
 
@@ -99,4 +101,113 @@ a {
 
 dd {
   overflow-wrap: anywhere;
+}
+
+.calm {
+  padding: 0.5rem 0.75rem;
+  border-left: 4px solid var(--muted);
+}
+
+.marks {
+  margin: 1rem 0;
+  padding: 0.5rem 0.75rem;
+  border: 2px solid var(--error);
+  background: var(--danger-background);
+}
+
+.table-wrap {
+  margin: 1rem 0;
+  overflow-x: auto;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+th,
+td {
+  padding: 0.35rem 0.5rem;
+  border-bottom: 1px solid var(--muted);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: break-word;
+}
+
+th {
+  white-space: nowrap;
+}
+
+td code.hash {
+  overflow-wrap: anywhere;
+}
+
+tr.raises td {
+  background: var(--danger-background);
+}
+
+.flag {
+  color: var(--error);
+  white-space: nowrap;
+}
+
+.flag.open-flag {
+  display: block;
+  white-space: normal;
+}
+
+/* The review pages hold wide tables: they get more room than the forms. */
+body:has(.wide-page) {
+  max-width: 68rem;
+}
+
+/* "Added" and "More rights" stand side by side where the width allows it. */
+table.changes td:nth-child(2) {
+  white-space: nowrap;
+}
+
+/* Names of the manifest (protocolVersion, mws-controller) stay whole unless they are very long. */
+table.changes td:nth-child(3) {
+  min-width: 10rem;
+}
+
+/* Every value stays inside the table, broken anywhere if it must; two values that differ only in spaces must not look
+   the same. */
+table.changes code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 40rem) {
+  table.changes thead,
+  table.stack thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  table.changes tr,
+  table.changes td,
+  table.stack tr,
+  table.stack td {
+    display: block;
+  }
+
+  table.changes tr,
+  table.stack tr {
+    border-bottom: 1px solid var(--muted);
+  }
+
+  table.changes td,
+  table.stack td {
+    padding: 0.1rem 0.5rem;
+    border: 0;
+  }
+
+  table.stack td::before {
+    content: attr(data-label) ": ";
+    font-weight: 600;
+  }
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/eralde/mndw-authors/internal/i18n"
 	"github.com/eralde/mndw-authors/internal/mail"
 	"github.com/eralde/mndw-authors/internal/plugins"
+	"github.com/eralde/mndw-authors/internal/review"
 	"github.com/eralde/mndw-authors/internal/store"
 	"github.com/eralde/mndw-authors/internal/web"
 )
@@ -181,6 +182,18 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 	}
 
 	pluginService.Register(site)
+
+	reviewService, err := review.New(review.Options{
+		Store:  db,
+		Clock:  clock.System{},
+		Logger: logger,
+		Jobs:   jobService,
+	})
+	if err != nil {
+		return err
+	}
+
+	reviewService.Register(site)
 
 	jobsCtx, stopJobs := context.WithCancel(ctx)
 

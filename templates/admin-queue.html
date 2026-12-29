@@ -1,0 +1,18 @@
+{{define "content"}}<div class="wide-page"><h1>{{.Title}}</h1>
+<p class="field-help">{{.T "review.queue_intro"}}</p>
+{{if .Data.Rows}}
+<div class="table-wrap">
+<table class="stack queue" role="table">
+<thead role="rowgroup"><tr role="row"><th role="columnheader">{{.T "review.col_plugin"}}</th><th role="columnheader">{{.T "review.col_version"}}</th><th role="columnheader">{{.T "review.col_level"}}</th><th role="columnheader">{{.T "review.col_author"}}</th><th role="columnheader">{{.T "review.col_waiting"}}</th></tr></thead>
+<tbody role="rowgroup">
+{{range .Data.Rows}}<tr role="row"><td role="cell" data-label="{{$.T "review.col_plugin"}}"><a href="/admin/submissions/{{.ID}}">{{.Plugin}}</a></td><td role="cell" data-label="{{$.T "review.col_version"}}">{{.Version}}</td><td role="cell" data-label="{{$.T "review.col_level"}}">{{.Level}}</td><td role="cell" data-label="{{$.T "review.col_author"}}">{{.Author}}</td><td role="cell" data-label="{{$.T "review.col_waiting"}}">{{if .Wait.Days}}{{$.T "review.age_dh" .Wait.Days .Wait.Hours}}{{else if .Wait.Hours}}{{$.T "review.age_hm" .Wait.Hours .Wait.Minutes}}{{else}}{{$.T "review.age_m" .Wait.Minutes}}{{end}}</td></tr>
+{{end}}</tbody>
+</table>
+</div>
+{{if .Data.More}}<p class="field-help">{{.T "review.queue_more" 200}}</p>{{end}}
+{{else}}
+<p>{{.T "review.queue_empty"}}</p>
+{{end}}
+<p><a href="/admin">{{.T "review.back_admin"}}</a></p>
+</div>
+{{end}}

@@ -717,6 +717,16 @@ func timeLabel(t time.Time) string {
 	return t.UTC().Format("2006-01-02 15:04 UTC")
 }
 
+// CommitLink is the link to a commit for a page other than the author's: the source must already be in the spelling the
+// service stores, and only a host whose link form is known gets one.
+func CommitLink(source, commit string) string {
+	if checked, err := normalizeSourceURL(source); err != nil || checked != source {
+		return ""
+	}
+
+	return commitLink(source, commit)
+}
+
 // commitLink is the address of a commit on the hosts whose scheme is known; any other host gets no link.
 func commitLink(source, commit string) string {
 	if commit == "" {

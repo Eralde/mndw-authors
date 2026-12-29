@@ -1,0 +1,92 @@
+{{define "content"}}<div class="wide-page"><h1>{{.Title}}</h1>
+<p><a href="/admin/submissions">{{.T "review.back"}}</a></p>
+{{with .Data}}
+{{if eq .Status "waiting"}}
+<p class="field-help">{{$.T "review.stranger_note"}}</p>
+<h2>{{.Plugin}} {{.Version}}</h2>
+{{range .Marks}}
+<div class="marks" role="alert">
+<p><strong>{{$.T (printf "review.mark_%s" .Key)}}</strong>{{if eq .Key "folder"}} {{$.T "review.mark_folder_note"}}{{end}}</p>
+<dl>
+{{if or .Prev (eq .Key "folder")}}<dt>{{$.T .WasKey}}</dt><dd>{{if .Prev}}{{.Prev}}{{else}}{{$.T "plugins.root_folder"}}{{end}}</dd>{{end}}
+<dt>{{$.T .NowKey}}</dt><dd>{{if .Cur}}{{.Cur}}{{else}}{{$.T "plugins.root_folder"}}{{end}}</dd>
+</dl>
+</div>
+{{end}}
+<dl>
+<dt>{{$.T "review.author"}}</dt><dd>{{.Author}}</dd>
+<dt>{{$.T "review.col_level"}}</dt><dd>{{.Level}}</dd>
+<dt>{{$.T "submission.tag"}}</dt><dd>{{.Tag}}</dd>
+<dt>{{$.T "submission.commit"}}</dt><dd><code>{{.Commit}}</code>{{if .CommitLink}} <a href="{{.CommitLink}}" rel="noopener noreferrer nofollow">{{$.T "submission.open_commit"}}</a>{{end}}</dd>
+<dt>{{$.T "plugins.source"}}</dt><dd>{{.Source}}</dd>
+<dt>{{$.T "plugins.folder"}}</dt><dd>{{if .Folder}}{{.Folder}}{{else}}{{$.T "plugins.root_folder"}}{{end}}</dd>
+<dt>{{$.T "plugins.license"}}</dt><dd>{{.License}}</dd>
+<dt>{{$.T "review.waiting_since"}}</dt><dd>{{.Since}}</dd>
+</dl>
+{{if .First}}
+<p class="calm">{{$.T "review.first_version"}}</p>
+{{else if .PrevVersion}}
+<p class="field-help">{{$.T "review.last_approved"}} <code>{{.PrevVersion}}</code>, {{$.T "review.col_level"}} <code>{{.PrevLevel}}</code></p>
+{{end}}
+
+<h2>{{if .First}}{{$.T "review.asks_title"}}{{else}}{{$.T "review.changes_title"}}{{end}}</h2>
+{{if .ManifestFailed}}
+<p class="marks">{{$.T "review.manifest_failed"}}</p>
+{{else}}
+{{if .PrevFailed}}<p class="marks">{{$.T "review.prev_failed"}}</p>{{end}}
+{{if .ValuesCut}}<p class="marks" role="alert">{{$.T "review.values_cut"}}</p>{{end}}
+{{if .HasBackend}}<p class="field-help">{{$.T "review.backend_note"}}</p>{{end}}
+{{if .Changes}}
+{{if .Raising}}<p><strong>{{$.T "review.highlighted"}}</strong> {{range $i, $p := .Parts}}{{if $i}}, {{end}}{{$.T $p.Key $p.N}}{{end}}. {{if .First}}{{$.T "review.summary_first"}}{{else}}{{$.T "review.summary"}}{{end}}</p>{{end}}
+<div class="table-wrap">
+<table class="changes" role="table">
+<thead role="rowgroup"><tr role="row"><th role="columnheader">{{$.T "review.col_area"}}</th><th role="columnheader">{{$.T "review.col_change"}}</th><th role="columnheader">{{$.T "review.col_item"}}</th><th role="columnheader">{{$.T "review.col_value"}}</th></tr></thead>
+<tbody role="rowgroup">
+{{range .Changes}}<tr role="row"{{if .Raises}} class="raises"{{end}}>
+<td role="cell">{{$.T (printf "review.area.%s" .Area)}}</td>
+<td role="cell">{{$.T (printf "review.kind.%s" .Kind)}}{{if .Raises}} <strong class="flag">{{$.T "review.raises"}}</strong>{{end}}{{if .Open}} <strong class="flag open-flag">{{$.T "review.open_route"}}</strong>{{end}}</td>
+<td role="cell">{{if .Name}}<code>{{.Name}}</code>{{end}}{{if .Field}} <code>{{.Field}}</code>{{end}}</td>
+<td role="cell">{{range .Names}}<code>{{.}}</code> {{end}}{{if .From}}<code>{{.From}}</code>{{end}}{{if and .From .To}} → {{end}}{{if .To}}<code>{{.To}}</code>{{end}}</td>
+</tr>
+{{end}}</tbody>
+</table>
+</div>
+{{if .MoreChanges}}<p class="field-help">{{$.T "review.changes_more" .MoreChanges}}</p>{{end}}
+{{else}}
+<p>{{$.T "review.changes_none"}}</p>
+{{end}}
+{{end}}
+
+<h2>{{$.T "submission.archives"}}</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>{{$.T "review.col_target"}}</th><th>{{$.T "review.col_size"}}</th><th>SHA-256</th></tr></thead>
+<tbody>
+{{range .Archives}}<tr>
+<td>{{if .Target}}{{.Target}}{{else}}{{$.T "submission.archive_single"}}{{end}}</td>
+<td>{{if .Size.Big}}{{$.T "submission.size_mib" .Size.Value}}{{else}}{{$.T "submission.size_kib" .Size.Value}}{{end}}</td>
+<td><code class="hash">{{.SHA256}}</code></td>
+</tr>
+{{end}}</tbody>
+</table>
+</div>
+
+<h2>{{$.T "review.downloads"}}</h2>
+{{if and .First (not .Diffed)}}<p class="field-help">{{$.T "review.no_diff"}}</p>{{end}}
+<ul>
+{{range .Files}}{{if .Empty}}<li>{{$.T .Key}} — {{$.T "review.nothing_changed"}}</li>
+{{else}}<li><a href="/admin/submissions/{{$.Data.ID}}/files/{{.Name}}">{{$.T .Key}}</a> — {{if .Size.Big}}{{$.T "submission.size_mib" .Size.Value}}{{else}}{{$.T "submission.size_kib" .Size.Value}}{{end}}{{if .Cut}} ({{$.T "review.file_cut"}}){{end}}</li>
+{{end}}{{end}}{{range .Archives}}<li><a href="/admin/submissions/{{$.Data.ID}}/files/{{.File}}">{{$.T "review.file_archive"}}{{if .Target}}: {{.Target}}{{end}}</a> — {{if .Size.Big}}{{$.T "submission.size_mib" .Size.Value}}{{else}}{{$.T "submission.size_kib" .Size.Value}}{{end}}</li>
+{{end}}</ul>
+
+<h2>{{$.T "submission.log"}}</h2>
+<p class="field-help">{{$.T "review.log_note"}}</p>
+{{if .LogCut}}<p class="calm">{{$.T "submission.log_cut"}}</p>{{end}}
+{{if .LogShownCut}}<p class="calm">{{$.T "review.log_shown_cut"}}</p>{{end}}
+{{if .Log}}<pre class="log" dir="ltr" tabindex="0">{{.Log}}</pre>{{else}}<p>{{$.T "submission.log_empty"}}</p>{{end}}
+{{else}}
+<p class="calm">{{$.T (printf "review.status_%s" .Status)}}</p>
+{{end}}
+{{end}}
+</div>
+{{end}}
