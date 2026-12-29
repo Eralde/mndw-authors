@@ -1,6 +1,7 @@
 package review
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -15,6 +16,8 @@ import (
 	"time"
 
 	"github.com/eralde/mndw-authors/internal/jobs"
+	"github.com/eralde/mndw-authors/internal/mail"
+	"github.com/eralde/mndw-authors/internal/plugins"
 	"github.com/eralde/mndw-authors/internal/snapshot"
 	"github.com/eralde/mndw-authors/internal/web"
 	"github.com/eralde/mndw-authors/internal/web/webtest"
@@ -53,7 +56,24 @@ func newEnv(t *testing.T, options ...webtest.Option) *env {
 		t.Fatal(err)
 	}
 
-	service, err := New(Options{Store: e.Store, Clock: e.Clock, Logger: e.Logger, Jobs: queue})
+	pluginService, err := plugins.New(plugins.Options{
+		Store:   e.Store,
+		Clock:   e.Clock,
+		Logger:  e.Logger,
+		Jobs:    queue,
+		Catalog: e.Catalog,
+		BaseURL: "https://authors.example.org",
+		Letters: func(_ string, _ int64, msg mail.Message) {
+			if sendErr := e.Outbox.Send(context.Background(), msg); sendErr != nil {
+				t.Error(sendErr)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	service, err := New(Options{Store: e.Store, Clock: e.Clock, Logger: e.Logger, Jobs: queue, Plugins: pluginService})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,6 +193,9 @@ type subSpec struct {
 	Outcome    string
 	CheckState string
 	Job        int64
+	// Registration is the plugin registration the version belongs to; Lang the language of its letters.
+	Registration int64
+	Lang         string
 }
 
 func (e *env) submission(t *testing.T, spec subSpec) int64 {
@@ -210,6 +233,10 @@ func (e *env) submission(t *testing.T, spec subSpec) int64 {
 		spec.Job = e.job(t, jobSpec{Entry: entry(plainManifest), Log: "ok\n", Snapshot: "tar", Archives: map[string]string{"": "zip"}})
 	}
 
+	if spec.Lang == "" {
+		spec.Lang = "en"
+	}
+
 	var outcome, closed any
 
 	if spec.Outcome != "" {
@@ -218,20 +245,22 @@ func (e *env) submission(t *testing.T, spec subSpec) int64 {
 
 	result, err := e.Store.DB().Exec(
 		`INSERT INTO plugin_submissions (account_id, plugin_name, source_url, folder, license, tag, lang, job_id, created_at, outcome,
-			closed_at, check_state, check_version, check_level)
-		VALUES (?, ?, ?, ?, ?, ?, 'en', ?, ?, ?, ?, ?, ?, '0.8')`,
+			closed_at, check_state, check_version, check_level, registration_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '0.8', ?)`,
 		spec.Account,
 		spec.Plugin,
 		spec.Source,
 		spec.Folder,
 		spec.License,
 		spec.Tag,
+		spec.Lang,
 		spec.Job,
 		e.Clock.Now().UnixMicro(),
 		outcome,
 		closed,
 		spec.CheckState,
 		spec.Version,
+		sql.NullInt64{Int64: spec.Registration, Valid: spec.Registration != 0},
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -458,8 +487,8 @@ func TestThePageComparesWithTheVersionTheCodeChangesWereMadeAgainst(t *testing.T
 		{
 			"built when nothing was approved",
 			0,
-			[]string{"This is the first version of this plugin.", "A newer version was approved after this one was built", "<dd>2.0.0</dd>"},
-			[]string{"Compared with the approved version:"},
+			[]string{"No version was approved yet when this one was built", "Another version was approved after this one was built.", "<dd>2.0.0</dd>"},
+			[]string{"Compared with the approved version:", "This is the first version of this plugin.", "code changes are against the older one"},
 		},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -743,8 +772,9 @@ func TestASubmissionThatDoesNotWaitSaysSo(t *testing.T) {
 			t.Errorf("%+v: status %d", row.spec, resp.StatusCode)
 		}
 
-		mustContain(t, body, row.want)
-		mustNotContain(t, body, "Alice", "Downloads")
+		// Every state says which version it is about, and none offers what only a waiting version has.
+		mustContain(t, body, row.want, "ping 1.0.0", "Alice (author-2)", "<dd>v1.0.0</dd>", "<code>"+commit+"</code>")
+		mustNotContain(t, body, "Downloads", "Approve")
 	}
 
 	for _, path := range []string{"/admin/submissions/999", "/admin/submissions/0", "/admin/submissions/abc", "/admin/submissions/-1"} {
@@ -1008,6 +1038,15 @@ func TestACutPatchIsSaid(t *testing.T) {
 
 	mustContain(t, body, "Code changes</a>")
 	mustNotContain(t, body, "cut: too large")
+
+	// The administrator who is about to approve reads it again on the question.
+	_, body = e.get(t, fmt.Sprintf("/admin/submissions/%d/approve", cut))
+
+	mustContain(t, body, "The code changes are cut")
+
+	_, body = e.get(t, fmt.Sprintf("/admin/submissions/%d/approve", whole))
+
+	mustNotContain(t, body, "The code changes are cut")
 }
 
 func TestTheQueueShowsTheAuthorThroughVisible(t *testing.T) {

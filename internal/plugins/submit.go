@@ -19,6 +19,9 @@ const (
 
 	outcomeFailed   = "failed"
 	outcomeCanceled = "canceled"
+	// The two outcomes an administrator's decision writes (the review package owns the decision).
+	outcomeApproved = "approved"
+	outcomeRejected = "rejected"
 )
 
 var (
@@ -41,6 +44,8 @@ const (
 	StateFailed        SubmissionState = "failed"
 	StateCheckFailed   SubmissionState = "check-failed"
 	StateCanceled      SubmissionState = "canceled"
+	StateApproved      SubmissionState = "approved"
+	StateRejected      SubmissionState = "rejected"
 )
 
 // tagAgain says, for every code a build can fail with, whether the same tag may be submitted again. A failure that
@@ -89,6 +94,10 @@ func stateOf(outcome, checkState string, job jobs.State, stage jobs.Stage, code 
 	switch {
 	case outcome == outcomeCanceled:
 		return StateCanceled
+	case outcome == outcomeApproved:
+		return StateApproved
+	case outcome == outcomeRejected:
+		return StateRejected
 	case job == jobs.StateFailed && code == jobs.CodeCanceled:
 		return StateCanceled
 	case checkState == checkFailed || (job == jobs.StateFailed && checkCode(code)):
@@ -153,9 +162,13 @@ type Submission struct {
 	Code          jobs.Code
 	CreatedLabel  string
 	FinishedLabel string
-	Archives      []ArchiveRow
-	Log           string
-	LogCut        bool
+	// DecidedLabel and Reason are the administrator's decision on an approved or rejected version. The reason is
+	// plain text, empty for an approval.
+	DecidedLabel string
+	Reason       string
+	Archives     []ArchiveRow
+	Log          string
+	LogCut       bool
 	// Stopping is true for the minute after a build that a build server had taken was canceled: the server may still
 	// be running it.
 	Stopping bool
@@ -588,12 +601,13 @@ func (s *Service) submission(ctx context.Context, accountID, pluginID, id int64)
 		closed                    sql.NullInt64
 		outcome                   string
 		checkState, checkCodeText string
+		reason                    string
 	)
 
 	err := s.db.DB().QueryRowContext(
 		ctx,
 		`SELECT s.id, plugin_registrations.id, s.plugin_name, s.source_url, s.folder, s.license, s.tag, s.job_id, s.created_at,
-			COALESCE(s.outcome, ''), s.check_state, s.check_code, s.closed_at
+			COALESCE(s.outcome, ''), s.check_state, s.check_code, s.closed_at, s.decision_reason
 		FROM plugin_submissions s JOIN plugin_registrations ON plugin_registrations.id = s.registration_id
 		WHERE s.id = ? AND plugin_registrations.id = ? AND plugin_registrations.account_id = ? AND `+liveRows,
 		id,
@@ -601,7 +615,7 @@ func (s *Service) submission(ctx context.Context, accountID, pluginID, id int64)
 		accountID,
 		s.cutoff(),
 	).Scan(&sub.ID, &sub.PluginID, &sub.PluginName, &sub.SourceURL, &sub.Folder, &sub.License, &sub.Tag, &jobID, &created,
-		&outcome, &checkState, &checkCodeText, &closed)
+		&outcome, &checkState, &checkCodeText, &closed, &reason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Submission{}, ErrNotFound
 	}
@@ -653,7 +667,15 @@ func (s *Service) submission(ctx context.Context, accountID, pluginID, id int64)
 		return sub, nil
 	}
 
-	if sub.State == StateWaitingReview {
+	if sub.State == StateApproved || sub.State == StateRejected {
+		sub.Reason = reason
+
+		if closed.Valid {
+			sub.DecidedLabel = timeLabel(time.UnixMicro(closed.Int64))
+		}
+	}
+
+	if sub.State == StateWaitingReview || sub.State == StateApproved || sub.State == StateRejected {
 		sub.Archives, err = s.archives(ctx, jobID)
 		if err != nil {
 			return Submission{}, err

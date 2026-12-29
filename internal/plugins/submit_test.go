@@ -1715,7 +1715,7 @@ func TestThePageShowsCheckingAndWaitingForReview(t *testing.T) {
 
 	_, body = pageOf(queued)
 
-	for _, want := range []string{"Waiting for approval", "aarch64", "mipsel", testCommit, "nothing will happen for now", "built fine", "Cancel this submission"} {
+	for _, want := range []string{"Waiting for approval", "aarch64", "mipsel", testCommit, "You will get a letter with the decision", "built fine", "Cancel this submission"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("the built page lacks %q", want)
 		}
@@ -2022,5 +2022,141 @@ func TestCommitLinksOnlyForTheKnownHosts(t *testing.T) {
 		if got := commitLink(row.source, row.commit); got != row.want {
 			t.Errorf("%s %q: got %q, want %q", row.source, row.commit, got, row.want)
 		}
+	}
+}
+
+// decide is what the review package writes when an administrator decides; the rules of the decision are tested there.
+func (e *submitEnv) decide(t *testing.T, id int64, outcome, reason string) {
+	t.Helper()
+
+	if _, err := e.Store.DB().ExecContext(
+		t.Context(),
+		`UPDATE plugin_submissions SET outcome = ?, check_state = ?, closed_at = ?, decision_reason = ? WHERE id = ?`,
+		outcome,
+		outcome,
+		e.Clock.Now().UnixMicro(),
+		reason,
+		id,
+	); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTheAuthorReadsTheDecisionAndItsReasonAsPlainText(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	path := fmt.Sprintf("/plugins/%d/submissions/%d", plugin, id)
+
+	env.decide(t, id, "rejected", "Route <b>x</b> is open.\nSecond line.")
+
+	_, page := env.Do(t, http.MethodGet, path, nil)
+
+	for _, want := range []string{"Rejected.", "Route &lt;b&gt;x&lt;/b&gt; is open.\nSecond line.", "the version number may stay the same", "2027-01-02 03:04 UTC", "aarch64"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("the rejected page lacks %q:\n%s", want, page)
+		}
+	}
+
+	if strings.Contains(page, "<b>x</b>") || strings.Contains(page, "Cancel this submission") {
+		t.Fatalf("the reason is text and a decided version has no cancel button:\n%s", page)
+	}
+
+	_, russian := env.Do(t, http.MethodGet, path, nil, "Accept-Language", "ru")
+
+	if !strings.Contains(russian, "Отклонено.") || !strings.Contains(russian, "номер версии можно оставить прежним") {
+		t.Fatalf("the Russian page:\n%s", russian)
+	}
+
+	env.decide(t, id, "approved", "")
+
+	_, page = env.Do(t, http.MethodGet, path, nil)
+
+	for _, want := range []string{"Approved.", "It is not in the catalog yet", "yours for good", "needs a higher number"} {
+		if !strings.Contains(page, want) {
+			t.Fatalf("the approved page lacks %q:\n%s", want, page)
+		}
+	}
+
+	if strings.Contains(page, "Cancel this submission") || strings.Contains(page, `class="reason"`) {
+		t.Fatalf("an approval has no cancel button and no reason:\n%s", page)
+	}
+}
+
+func TestACancelAfterTheDecisionChangesNothing(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	// The author's button was on a page that was read before the administrator pressed theirs.
+	env.decide(t, id, "approved", "")
+
+	if err := env.svc.cancel(t.Context(), 1, plugin, id); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateApproved {
+		t.Fatalf("a decision stays: %+v", got)
+	}
+}
+
+func TestARejectedVersionCanBeSentAgainWithANewTagButTheOldTagKeepsItsCommit(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	first := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	env.decide(t, first, "rejected", "no")
+
+	// The same version, a new tag and a new commit: the number of a rejected version is free.
+	second := env.submit(t, 1, plugin, "v1.0.0-fixed")
+	fixed := "abcdef0123456789abcdef0123456789abcdef01"
+
+	env.finishSuccess(t, "", fixed, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, second); got.State != StateWaitingReview {
+		t.Fatalf("the same version number is free after a rejection: %+v", got)
+	}
+
+	// The old tag moved to the fixed commit: it stays with the commit that was rejected.
+	if err := env.svc.cancel(t.Context(), 1, plugin, second); err != nil {
+		t.Fatal(err)
+	}
+
+	third := env.submit(t, 1, plugin, "v1.0.0")
+
+	env.finishSuccess(t, "", fixed, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, third); got.State != StateCheckFailed || got.Code != jobs.CodeCheckTagMoved {
+		t.Fatalf("a rejected tag keeps its commit: %+v", got)
 	}
 }

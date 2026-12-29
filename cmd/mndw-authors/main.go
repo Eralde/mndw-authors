@@ -184,10 +184,11 @@ func serve(ctx context.Context, settings config.Settings, logger *slog.Logger, r
 	pluginService.Register(site)
 
 	reviewService, err := review.New(review.Options{
-		Store:  db,
-		Clock:  clock.System{},
-		Logger: logger,
-		Jobs:   jobService,
+		Store:   db,
+		Clock:   clock.System{},
+		Logger:  logger,
+		Jobs:    jobService,
+		Plugins: pluginService,
 	})
 	if err != nil {
 		return err

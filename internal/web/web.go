@@ -256,7 +256,10 @@ func staticFiles() http.Handler {
 	})
 }
 
-// parsePages builds one template set per page: the shared layout plus the page's own "content" block.
+// sharedParts holds blocks that more than one page shows, so that they cannot differ.
+const sharedParts = "parts.html"
+
+// parsePages builds one template set per page: the shared layout and parts plus the page's own "content" block.
 func parsePages() (map[string]*template.Template, error) {
 	entries, err := fs.ReadDir(templates.FS, ".")
 	if err != nil {
@@ -268,11 +271,11 @@ func parsePages() (map[string]*template.Template, error) {
 	for _, e := range entries {
 		name := e.Name()
 
-		if name == "layout.html" || path.Ext(name) != ".html" {
+		if name == "layout.html" || name == sharedParts || path.Ext(name) != ".html" {
 			continue
 		}
 
-		t, err := template.ParseFS(templates.FS, "layout.html", name)
+		t, err := template.ParseFS(templates.FS, "layout.html", sharedParts, name)
 		if err != nil {
 			return nil, fmt.Errorf("parse the %s template: %w", name, err)
 		}

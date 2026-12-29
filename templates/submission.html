@@ -6,6 +6,10 @@
 <h2>{{$.T "submission.reason"}}</h2>
 <p>{{$.T (printf "submission.code.%s" .Code)}}</p>
 {{end}}
+{{if .Reason}}
+<h2>{{$.T "submission.decision_reason"}}</h2>
+<p class="reason">{{.Reason}}</p>
+{{end}}
 {{if .Stopping}}<p class="notice">{{$.T "submission.stopping"}}</p>{{end}}
 <dl>
 <dt>{{$.T "submission.plugin"}}</dt><dd>{{.PluginName}}</dd>
@@ -16,6 +20,7 @@
 <dt>{{$.T "plugins.license"}}</dt><dd>{{.License}}</dd>
 <dt>{{$.T "submission.submitted"}}</dt><dd>{{.CreatedLabel}}</dd>
 {{if .FinishedLabel}}<dt>{{$.T "submission.finished"}}</dt><dd>{{.FinishedLabel}}</dd>{{end}}
+{{if .DecidedLabel}}<dt>{{$.T "submission.decided"}}</dt><dd>{{.DecidedLabel}}</dd>{{end}}
 </dl>
 <p class="field-help">{{$.T "submission.registered_note"}}</p>
 {{if .Archives}}

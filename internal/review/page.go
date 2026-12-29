@@ -77,6 +77,13 @@ func newMark(key, prev, cur string) mark {
 	return mark{Key: key, WasKey: "review.was", NowKey: "review.now", Prev: prev, Cur: cur}
 }
 
+// withWas names the older value of a mark with a key of its own, for a version that is no longer approved.
+func withWas(m mark, key string) mark {
+	m.WasKey = key
+
+	return m
+}
+
 type pageData struct {
 	Status         string
 	ID             int64
@@ -110,6 +117,47 @@ type pageData struct {
 	Log            string
 	LogCut         bool
 	LogShownCut    bool
+	// AuthorBlocked says that the author's account is blocked: the version cannot be approved. RejectedBefore is the
+	// last rejection of this plugin after its last approved version, if there is one.
+	AuthorBlocked  bool
+	RejectedBefore *rejectedBefore
+	// CodeChangesCut says that a file of code changes was cut to keep.
+	CodeChangesCut bool
+	// NoticeChar is the character a refused reason holds that cannot be seen, and NoticeLine its line.
+	NoticeChar string
+	NoticeLine int
+	// Hash is the archives' hash and Commit the build's commit: the forms of a waiting version carry both back.
+	Hash string
+	// Notice is the key of the red box that says a press decided nothing. TypedReason is a refused reason, given back.
+	Notice      string
+	TypedReason string
+	// NoCompare says that the first version was built before any version was approved, and one is approved now.
+	NoCompare bool
+	// Withdrawn says that the version compared with is no longer approved.
+	Withdrawn bool
+	// The decision of a version nobody waits for any more.
+	Decision      string
+	DecidedBy     string
+	DecidedAt     string
+	DecidedReason string
+}
+
+// rejectedBefore is what a rejected version of the same plugin said, for the review of the next one.
+type rejectedBefore struct {
+	Version string
+	At      string
+	Reason  string
+}
+
+// CanApprove says whether the page offers an approval: nobody has seen what a version asks for when its manifest cannot
+// be read, and the version of a blocked author goes no further.
+func (d pageData) CanApprove() bool {
+	return !d.ManifestFailed && !d.AuthorBlocked
+}
+
+// AnyBox says whether the page shows a red box of any kind.
+func (d pageData) AnyBox() bool {
+	return len(d.Marks) > 0 || d.ManifestFailed || d.PrevFailed || d.ValuesCut || d.AuthorBlocked || d.RejectedBefore != nil
 }
 
 // row is a line of the table: a change, or, for packages, all the names of one kind of change.
@@ -130,37 +178,92 @@ func authorLabel(name, id string) string {
 }
 
 func (s *Service) getPage(w http.ResponseWriter, r *http.Request) {
+	id, ok := submissionID(w, r)
+
+	if !ok {
+		return
+	}
+
+	s.showPage(w, r, id, http.StatusOK, reasonFine, "")
+}
+
+// submissionID reads the number in the path; a bad one answers not found.
+func submissionID(w http.ResponseWriter, r *http.Request) (int64, bool) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		web.Error(w, r, http.StatusNotFound)
 
-		return
+		return 0, false
 	}
 
+	return id, true
+}
+
+// readPage reads a submission and what its page shows. A missing one answers not found and a failure the plain error
+// page; both mean the caller returns.
+func (s *Service) readPage(w http.ResponseWriter, r *http.Request, id int64) (record, pageData, bool) {
 	rec, err := s.load(r.Context(), id)
 	if errors.Is(err, sql.ErrNoRows) {
 		web.Error(w, r, http.StatusNotFound)
 
-		return
+		return record{}, pageData{}, false
 	}
 
 	if err != nil {
 		s.fail(w, r, "read a submission", err)
 
-		return
+		return record{}, pageData{}, false
 	}
 
-	data := pageData{Status: rec.status(), ID: rec.id}
+	data := pageData{
+		Status:     rec.status(),
+		ID:         rec.id,
+		Plugin:     visible(rec.plugin, maxName),
+		Version:    visible(rec.version, maxName),
+		Tag:        visible(rec.tag, maxName),
+		Author:     authorLabel(rec.authorName, rec.authorID),
+		Commit:     visible(rec.commit, 40),
+		CommitLink: plugins.CommitLink(rec.source, rec.commit),
+	}
 
-	if data.Status == statusWaiting {
+	switch data.Status {
+	case statusWaiting:
 		if data, err = s.fill(r.Context(), rec); err != nil {
 			s.fail(w, r, "read a submission to review", err)
 
-			return
+			return record{}, pageData{}, false
+		}
+	case statusDecided:
+		data.Decision, data.DecidedReason = outcomeApproved, rec.reason
+
+		if rec.outcome == outcomeRejected || rec.checkState == outcomeRejected {
+			data.Decision = outcomeRejected
+		}
+
+		if rec.deciderID != "" {
+			data.DecidedBy, data.DecidedAt = authorLabel(rec.deciderName, rec.deciderID), rec.decidedAt.Format("2006-01-02 15:04 UTC")
 		}
 	}
 
-	s.site.Render(w, r, http.StatusOK, web.View{Name: "admin-submission", TitleKey: "review.page_title", Data: data})
+	return rec, data, true
+}
+
+// showPage writes the page of a submission with a status; a refused press shows its notice and the reason that was
+// typed above the page it is about.
+func (s *Service) showPage(w http.ResponseWriter, r *http.Request, id int64, status int, notice reasonProblem, reason string) {
+	_, data, ok := s.readPage(w, r, id)
+
+	if !ok {
+		return
+	}
+
+	data.Notice, data.TypedReason = notice.Key, reason
+
+	if notice.Char != 0 {
+		data.NoticeChar, data.NoticeLine = fmt.Sprintf("[U+%04X]", notice.Char), notice.Line
+	}
+
+	s.site.Render(w, r, status, web.View{Name: "admin-submission", TitleKey: "review.page_title", Data: data})
 }
 
 // fill gathers everything the page of a waiting submission shows. A file that cannot be read never fails the page: it
@@ -187,6 +290,8 @@ func (s *Service) fill(ctx context.Context, rec record) (pageData, error) {
 		Folder:     visible(rec.folder, maxText),
 		Diffed:     job.Diffed,
 		License:    visible(rec.license, maxName),
+
+		AuthorBlocked: rec.authorBlocked,
 	}
 
 	prev, before, err := s.compare(ctx, rec, job, &data)
@@ -219,13 +324,61 @@ func (s *Service) fill(ctx context.Context, rec record) (pageData, error) {
 		return pageData{}, err
 	}
 
+	if data.Hash, err = archivesHash(ctx, s.db.DB(), rec.jobID); err != nil {
+		return pageData{}, err
+	}
+
 	data.Files = files(job)
+
+	for _, f := range data.Files {
+		data.CodeChangesCut = data.CodeChangesCut || f.Cut && (f.Name == "patch" || f.Name == "lockfiles")
+	}
+
+	if data.RejectedBefore, err = s.rejectedBefore(ctx, rec); err != nil {
+		return pageData{}, err
+	}
 
 	if data.Log, data.LogCut, data.LogShownCut, err = s.logOf(ctx, job); err != nil {
 		return pageData{}, err
 	}
 
 	return data, nil
+}
+
+// rejectedBefore finds the last rejection of this plugin after its last approved version before this one. An author
+// may send the same tag and commit again, and a second administrator should read why the first refused it.
+func (s *Service) rejectedBefore(ctx context.Context, rec record) (*rejectedBefore, error) {
+	var (
+		version, reason string
+		closed          int64
+	)
+
+	err := s.db.DB().QueryRowContext(
+		ctx,
+		`SELECT check_version, decision_reason, COALESCE(closed_at, 0) FROM plugin_submissions
+		WHERE registration_id = ? AND check_state = 'rejected' AND id < ?
+			AND id > COALESCE((SELECT MAX(id) FROM plugin_submissions
+				WHERE registration_id = ? AND check_state = 'approved' AND id < ?), 0)
+		ORDER BY id DESC LIMIT 1`,
+		rec.registrationID,
+		rec.id,
+		rec.registrationID,
+		rec.id,
+	).Scan(&version, &reason, &closed)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+
+	if err != nil {
+		return nil, err
+	}
+
+	return &rejectedBefore{
+		Version: visible(version, maxName),
+		At:      time.UnixMicro(closed).UTC().Format("2006-01-02 15:04 UTC"),
+		// The reason was checked when it was stored, and its line ends are part of it.
+		Reason: reason,
+	}, nil
 }
 
 // compare finds what the version is compared with: the approved version its code changes were made against (the
@@ -240,7 +393,7 @@ func (s *Service) compare(ctx context.Context, rec record, job jobs.Job, data *p
 	var prev *record
 
 	if job.PreviousJobID == 0 {
-		data.First = true
+		data.First, data.NoCompare = true, hasNewest
 	} else {
 		found, loadErr := s.loadByJob(ctx, job.PreviousJobID)
 
@@ -254,12 +407,17 @@ func (s *Service) compare(ctx context.Context, rec record, job jobs.Job, data *p
 		}
 	}
 
-	if hasNewest && (prev == nil || newest.id != prev.id) {
+	// A version approved after this one was built, when the code changes were made against an older one or against none.
+	// The newest approved version is never older than the one compared with, unless that one is no longer approved.
+	if hasNewest && (prev == nil || newest.id > prev.id) {
 		box := newMark("newer", "", visible(newest.version, maxName))
 		box.NowKey = "review.newest"
 
-		if prev != nil {
+		switch {
+		case prev != nil:
 			box.Prev, box.WasKey = visible(prev.version, maxName), "review.compared"
+		case data.First:
+			box.Key = "newer_first"
 		}
 
 		data.Marks = append(data.Marks, box)
@@ -271,16 +429,24 @@ func (s *Service) compare(ctx context.Context, rec record, job jobs.Job, data *p
 
 	data.PrevVersion, data.PrevLevel = visible(prev.version, maxName), visible(prev.level, maxName)
 
+	was := "review.was"
+
+	if prev.checkState != "approved" {
+		data.Withdrawn, was = true, "review.compared"
+
+		data.Marks = append(data.Marks, withWas(newMark("withdrawn", data.PrevVersion, ""), was))
+	}
+
 	if prev.source != rec.source {
-		data.Marks = append(data.Marks, newMark("source", visible(prev.source, maxText), data.Source))
+		data.Marks = append(data.Marks, withWas(newMark("source", visible(prev.source, maxText), data.Source), was))
 	}
 
 	if prev.accountID != rec.accountID {
-		data.Marks = append(data.Marks, newMark("author", authorLabel(prev.authorName, prev.authorID), data.Author))
+		data.Marks = append(data.Marks, withWas(newMark("author", authorLabel(prev.authorName, prev.authorID), data.Author), was))
 	}
 
 	if prev.folder != rec.folder {
-		data.Marks = append(data.Marks, newMark("folder", visible(prev.folder, maxText), data.Folder))
+		data.Marks = append(data.Marks, withWas(newMark("folder", visible(prev.folder, maxText), data.Folder), was))
 	}
 
 	before, err := s.manifestOf(ctx, prev.jobID)

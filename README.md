@@ -9,8 +9,9 @@ signs with mndw's own command.
 **State: in development.** The service has settings, the SQLite store with its migrations, the web layer (security
 headers, request log, error pages, CSRF checks, `/healthz`), the development mail outbox, the English and Russian text
 catalog, letters through a mail provider, accounts, plugin registration pages, the build queue with its builder, and
-the submission of a tag for a build. The check of the built archives, the review and the publishing do not exist
-yet, and there is nothing to install or deploy; the rest of this page describes the service's current limits.
+the submission of a tag for a build, the check of the built archives, and the review where an administrator approves
+or rejects a version. The publishing does not exist yet, so an approved version is not in any catalog, and there is
+nothing to install or deploy; the rest of this page describes the service's current limits.
 
 To try it, run `go run ./cmd/mndw-authors --dev` and open <http://127.0.0.1:8080/>. Development mode uses a temporary
 database, opens sign-up and writes letters to files (the link of the sign-up letter is in the `.eml` file; the log names the

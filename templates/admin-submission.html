@@ -1,18 +1,12 @@
 {{define "content"}}<div class="wide-page"><h1>{{.Title}}</h1>
 <p><a href="/admin/submissions">{{.T "review.back"}}</a></p>
 {{with .Data}}
+{{if .Notice}}<p class="marks" role="alert">{{if .NoticeChar}}{{$.T .Notice (printf "%s %s" .NoticeChar ($.T "review.reason_line" .NoticeLine))}}{{else}}{{$.T .Notice}}{{end}}{{if eq .Status "waiting"}} <a href="#decision">{{$.T "review.to_decision"}}</a>{{end}}</p>{{end}}
 {{if eq .Status "waiting"}}
+<p><a href="#decision">{{$.T "review.to_decision"}}</a></p>
 <p class="field-help">{{$.T "review.stranger_note"}}</p>
 <h2>{{.Plugin}} {{.Version}}</h2>
-{{range .Marks}}
-<div class="marks" role="alert">
-<p><strong>{{$.T (printf "review.mark_%s" .Key)}}</strong>{{if eq .Key "folder"}} {{$.T "review.mark_folder_note"}}{{end}}</p>
-<dl>
-{{if or .Prev (eq .Key "folder")}}<dt>{{$.T .WasKey}}</dt><dd>{{if .Prev}}{{.Prev}}{{else}}{{$.T "plugins.root_folder"}}{{end}}</dd>{{end}}
-<dt>{{$.T .NowKey}}</dt><dd>{{if .Cur}}{{.Cur}}{{else}}{{$.T "plugins.root_folder"}}{{end}}</dd>
-</dl>
-</div>
-{{end}}
+{{template "redboxes" $}}
 <dl>
 <dt>{{$.T "review.author"}}</dt><dd>{{.Author}}</dd>
 <dt>{{$.T "review.col_level"}}</dt><dd>{{.Level}}</dd>
@@ -24,17 +18,13 @@
 <dt>{{$.T "review.waiting_since"}}</dt><dd>{{.Since}}</dd>
 </dl>
 {{if .First}}
-<p class="calm">{{$.T "review.first_version"}}</p>
+<p class="calm">{{if .NoCompare}}{{$.T "review.no_compare"}}{{else}}{{$.T "review.first_version"}}{{end}}</p>
 {{else if .PrevVersion}}
-<p class="field-help">{{$.T "review.last_approved"}} <code>{{.PrevVersion}}</code>, {{$.T "review.col_level"}} <code>{{.PrevLevel}}</code></p>
+<p class="field-help">{{if .Withdrawn}}{{$.T "review.last_compared"}}{{else}}{{$.T "review.last_approved"}}{{end}} <code>{{.PrevVersion}}</code>, {{$.T "review.col_level"}} <code>{{.PrevLevel}}</code></p>
 {{end}}
 
+{{if not .ManifestFailed}}
 <h2>{{if .First}}{{$.T "review.asks_title"}}{{else}}{{$.T "review.changes_title"}}{{end}}</h2>
-{{if .ManifestFailed}}
-<p class="marks">{{$.T "review.manifest_failed"}}</p>
-{{else}}
-{{if .PrevFailed}}<p class="marks">{{$.T "review.prev_failed"}}</p>{{end}}
-{{if .ValuesCut}}<p class="marks" role="alert">{{$.T "review.values_cut"}}</p>{{end}}
 {{if .HasBackend}}<p class="field-help">{{$.T "review.backend_note"}}</p>{{end}}
 {{if .Changes}}
 {{if .Raising}}<p><strong>{{$.T "review.highlighted"}}</strong> {{range $i, $p := .Parts}}{{if $i}}, {{end}}{{$.T $p.Key $p.N}}{{end}}. {{if .First}}{{$.T "review.summary_first"}}{{else}}{{$.T "review.summary"}}{{end}}</p>{{end}}
@@ -79,13 +69,42 @@
 {{end}}{{end}}{{range .Archives}}<li><a href="/admin/submissions/{{$.Data.ID}}/files/{{.File}}">{{$.T "review.file_archive"}}{{if .Target}}: {{.Target}}{{end}}</a> — {{if .Size.Big}}{{$.T "submission.size_mib" .Size.Value}}{{else}}{{$.T "submission.size_kib" .Size.Value}}{{end}}</li>
 {{end}}</ul>
 
+<h2 id="decision">{{$.T "review.decision_title"}}</h2>
+<p class="field-help">{{$.T "review.decision_help"}}</p>
+{{if .CanApprove}}<form method="get" action="/admin/submissions/{{.ID}}/approve" class="stacked">
+<p class="field-help">{{$.T "review.approve_note"}}</p>
+<button type="submit">{{$.T "review.approve"}}</button>
+</form>{{end}}
+<form method="post" action="/admin/submissions/{{.ID}}/reject" class="stacked">
+<input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+<input type="hidden" name="commit" value="{{.Commit}}">
+<input type="hidden" name="archives" value="{{.Hash}}">
+<label for="reason">{{$.T "review.reason"}}</label>
+<textarea id="reason" name="reason" rows="5" maxlength="2000" required>{{.TypedReason}}</textarea>
+<p class="field-help">{{$.T "review.reason_help"}}</p>
+<button type="submit">{{$.T "review.reject"}}</button>
+</form>
+
 <h2>{{$.T "submission.log"}}</h2>
 <p class="field-help">{{$.T "review.log_note"}}</p>
 {{if .LogCut}}<p class="calm">{{$.T "submission.log_cut"}}</p>{{end}}
 {{if .LogShownCut}}<p class="calm">{{$.T "review.log_shown_cut"}}</p>{{end}}
 {{if .Log}}<pre class="log" dir="ltr" tabindex="0">{{.Log}}</pre>{{else}}<p>{{$.T "submission.log_empty"}}</p>{{end}}
 {{else}}
+<h2>{{.Plugin}} {{.Version}}</h2>
+<dl>
+<dt>{{$.T "review.author"}}</dt><dd>{{.Author}}</dd>
+<dt>{{$.T "submission.tag"}}</dt><dd>{{.Tag}}</dd>
+<dt>{{$.T "submission.commit"}}</dt><dd><code>{{.Commit}}</code>{{if .CommitLink}} <a href="{{.CommitLink}}" rel="noopener noreferrer nofollow">{{$.T "submission.open_commit"}}</a>{{end}}</dd>
+</dl>
+{{if and (eq .Status "decided") .DecidedBy}}
+<h2>{{$.T (printf "review.decided_%s" .Decision)}}</h2>
+<p class="calm">{{$.T (printf "review.status_%s" .Decision) .DecidedBy .DecidedAt}}</p>
+{{if .DecidedReason}}<p><strong>{{$.T "review.status_reason"}}</strong></p>
+<p class="reason">{{.DecidedReason}}</p>{{end}}
+{{else}}
 <p class="calm">{{$.T (printf "review.status_%s" .Status)}}</p>
+{{end}}
 {{end}}
 {{end}}
 </div>

@@ -1,6 +1,8 @@
 package plugins
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -410,7 +412,7 @@ func TestReadingAndChangingIgnoreExpiredRowsAndDeleteNothing(t *testing.T) {
 		t.Fatalf("an expired registration cannot be given back: %v", err)
 	}
 
-	if err = service.MarkApproved(t.Context(), id); !errors.Is(err, ErrNotFound) {
+	if err = markApproved(t.Context(), service, id); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("an expired registration cannot be approved: %v", err)
 	}
 
@@ -587,7 +589,7 @@ func TestRegistrationLimitIsShownOnThePage(t *testing.T) {
 	*currentAccountID = 1
 
 	for _, id := range []int64{1, 2, 3} {
-		if err := service.MarkApproved(t.Context(), id); err != nil {
+		if err := markApproved(t.Context(), service, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -817,7 +819,7 @@ func TestApprovedNameCannotBeGivenBack(t *testing.T) {
 	// The clock went back a second since the registration: the approval time must still not be before it.
 	env.Clock.Advance(-time.Second)
 
-	if err = service.MarkApproved(t.Context(), id); err != nil {
+	if err = markApproved(t.Context(), service, id); err != nil {
 		t.Fatal(err)
 	}
 
@@ -911,4 +913,9 @@ func TestRegistrationNeedsAConfirmedUnblockedAccount(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("the page answers a blocked account with not found: %d", resp.StatusCode)
 	}
+}
+
+// markApproved is what an approval does to the name, on its own: the decision itself belongs to the review package.
+func markApproved(ctx context.Context, s *Service, id int64) error {
+	return s.inTx(ctx, "approval", func(tx *sql.Tx) error { return s.MarkApprovedIn(ctx, tx, id) })
 }

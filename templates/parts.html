@@ -1,0 +1,26 @@
+{{/* The red boxes of a version waiting for review: the version page and the question before an approval show the same. */}}
+{{define "redboxes"}}{{with .Data}}
+{{if .AuthorBlocked}}<p class="marks" role="alert">{{$.T "review.mark_author_blocked"}}</p>{{end}}
+{{if .RejectedBefore}}
+<div class="marks" role="alert">
+<p><strong>{{$.T "review.mark_rejected_before"}}</strong></p>
+<dl>
+<dt>{{$.T "review.col_version"}}</dt><dd>{{.RejectedBefore.Version}}</dd>
+<dt>{{$.T "submission.decided"}}</dt><dd>{{.RejectedBefore.At}}</dd>
+<dt>{{$.T "submission.decision_reason"}}</dt><dd class="reason">{{.RejectedBefore.Reason}}</dd>
+</dl>
+</div>
+{{end}}
+{{range .Marks}}
+<div class="marks" role="alert">
+<p><strong>{{$.T (printf "review.mark_%s" .Key)}}</strong>{{if eq .Key "folder"}} {{$.T "review.mark_folder_note"}}{{end}}</p>
+<dl>
+{{if or .Prev (eq .Key "folder")}}<dt>{{$.T .WasKey}}</dt><dd>{{if .Prev}}{{.Prev}}{{else}}{{$.T "plugins.root_folder"}}{{end}}</dd>{{end}}
+{{if or .Cur (eq .Key "folder")}}<dt>{{$.T .NowKey}}</dt><dd>{{if .Cur}}{{.Cur}}{{else}}{{$.T "plugins.root_folder"}}{{end}}</dd>{{end}}
+</dl>
+</div>
+{{end}}
+{{if .ManifestFailed}}<p class="marks" role="alert">{{$.T "review.manifest_failed"}}</p>{{end}}
+{{if and .PrevFailed (not .ManifestFailed)}}<p class="marks" role="alert">{{$.T "review.prev_failed"}}</p>{{end}}
+{{if .ValuesCut}}<p class="marks" role="alert">{{$.T "review.values_cut"}}</p>{{end}}
+{{end}}{{end}}

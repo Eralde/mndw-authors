@@ -613,6 +613,8 @@ type exportedPluginSubmission struct {
 	CheckCode      string        `json:"check_code,omitempty" db:"check_code"`
 	CheckedVersion string        `json:"checked_version,omitempty" db:"check_version"`
 	CheckLevel     string        `json:"check_level,omitempty" db:"check_level"`
+	DecisionReason string        `json:"decision_reason,omitempty" db:"decision_reason"`
+	DecisionHash   string        `json:"decision_archives_hash,omitempty" db:"decision_hash"`
 	Build          exportedBuild `json:"build"`
 }
 
@@ -651,6 +653,7 @@ var baseAccountExportOmissions = slices.Concat(accountExportOmissionRows, buildJ
 func buildJobOmissions() []omittedExportField {
 	omissions := []omittedExportField{
 		{"plugin_submissions", "account_id", "the submission is already included under this account"},
+		{"plugin_submissions", "decided_by", "the account of another person: the author is told only that an administrator decided"},
 		{"build_archives", "job_id", "the archive is already included under its build"},
 		{"build_jobs", "source_url", "the same address as the submission's own copy"},
 		{"build_jobs", "tag", "the same tag as the submission's own copy"},
@@ -972,7 +975,7 @@ func (m *Management) appendExportSubmissions(ctx context.Context, accountID int6
 		ctx,
 		`SELECT s.id, s.registration_id, s.plugin_name, s.source_url, s.folder, s.license, s.tag, s.lang, s.job_id,
 			s.created_at, COALESCE(s.outcome, ''), s.closed_at, s.check_state, s.check_code, s.check_version, s.check_level,
-			j.id, j.state, j.created_at, j.attempts, j.finished_at, j.stage, j.commit_sha,
+			s.decision_reason, s.decision_hash, j.id, j.state, j.created_at, j.attempts, j.finished_at, j.stage, j.commit_sha,
 			j.error_code, j.log_size, j.log_truncated, j.snapshot_size, j.snapshot_sha256, j.plugin_name, j.plugin_version
 		FROM plugin_submissions s JOIN build_jobs j ON j.id = s.job_id WHERE s.account_id = ? ORDER BY s.id`,
 		accountID,
@@ -995,7 +998,7 @@ func (m *Management) appendExportSubmissions(ctx context.Context, accountID int6
 
 		if err = rows.Scan(&sub.ID, &registration, &sub.PluginName, &sub.SourceURL, &sub.Folder, &sub.License, &sub.Tag,
 			&sub.Language, &sub.JobID, &sub.CreatedAt, &sub.Outcome, &closed, &sub.CheckState, &sub.CheckCode,
-			&sub.CheckedVersion, &sub.CheckLevel, &b.ID, &b.State,
+			&sub.CheckedVersion, &sub.CheckLevel, &sub.DecisionReason, &sub.DecisionHash, &b.ID, &b.State,
 			&b.CreatedAt, &b.Attempts, &finished, &b.Stage, &b.Commit, &b.ErrorCode, &b.LogSize, &logTruncated,
 			&b.SnapshotSize, &b.SnapshotSHA256, &b.PluginName, &b.PluginVersion); err != nil {
 			return fmt.Errorf("read plugin submissions for export: %w", err)

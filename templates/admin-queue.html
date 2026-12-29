@@ -5,7 +5,7 @@
 <table class="stack queue" role="table">
 <thead role="rowgroup"><tr role="row"><th role="columnheader">{{.T "review.col_plugin"}}</th><th role="columnheader">{{.T "review.col_version"}}</th><th role="columnheader">{{.T "review.col_level"}}</th><th role="columnheader">{{.T "review.col_author"}}</th><th role="columnheader">{{.T "review.col_waiting"}}</th></tr></thead>
 <tbody role="rowgroup">
-{{range .Data.Rows}}<tr role="row"><td role="cell" data-label="{{$.T "review.col_plugin"}}"><a href="/admin/submissions/{{.ID}}">{{.Plugin}}</a></td><td role="cell" data-label="{{$.T "review.col_version"}}">{{.Version}}</td><td role="cell" data-label="{{$.T "review.col_level"}}">{{.Level}}</td><td role="cell" data-label="{{$.T "review.col_author"}}">{{.Author}}</td><td role="cell" data-label="{{$.T "review.col_waiting"}}">{{if .Wait.Days}}{{$.T "review.age_dh" .Wait.Days .Wait.Hours}}{{else if .Wait.Hours}}{{$.T "review.age_hm" .Wait.Hours .Wait.Minutes}}{{else}}{{$.T "review.age_m" .Wait.Minutes}}{{end}}</td></tr>
+{{range .Data.Rows}}<tr role="row"><td role="cell" data-label="{{$.T "review.col_plugin"}}"><a href="/admin/submissions/{{.ID}}">{{.Plugin}}</a></td><td role="cell" data-label="{{$.T "review.col_version"}}">{{.Version}}</td><td role="cell" data-label="{{$.T "review.col_level"}}">{{.Level}}</td><td role="cell" data-label="{{$.T "review.col_author"}}">{{.Author}}{{if .Blocked}} <strong class="flag">{{$.T "review.blocked_flag"}}</strong>{{end}}</td><td role="cell" data-label="{{$.T "review.col_waiting"}}">{{if .Wait.Days}}{{$.T "review.age_dh" .Wait.Days .Wait.Hours}}{{else if .Wait.Hours}}{{$.T "review.age_hm" .Wait.Hours .Wait.Minutes}}{{else}}{{$.T "review.age_m" .Wait.Minutes}}{{end}}</td></tr>
 {{end}}</tbody>
 </table>
 </div>

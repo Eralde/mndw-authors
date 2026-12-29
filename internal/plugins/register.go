@@ -336,33 +336,32 @@ func (s *Service) release(ctx context.Context, accountID, id int64) error {
 	return nil
 }
 
-// MarkApproved makes a registration's name permanent after a version has been approved. An expired registration is
-// not found. The approval time is never before the creation time, which the table checks, even when the clock went
-// back.
-func (s *Service) MarkApproved(ctx context.Context, id int64) error {
-	return s.inTx(ctx, "approval", func(tx *sql.Tx) error {
-		result, err := tx.ExecContext(
-			ctx,
-			"UPDATE plugin_registrations SET approved_at = COALESCE(approved_at, MAX(created_at, ?)) WHERE id = ? AND "+liveRows,
-			s.clock.Now().UTC().UnixMicro(),
-			id,
-			s.cutoff(),
-		)
-		if err != nil {
-			return fmt.Errorf("plugins: mark registration approved: %w", err)
-		}
+// MarkApprovedIn makes a registration's name permanent, inside the transaction of the caller that approves the version.
+// It must run before the submission is closed: a name that only an open submission holds is still live until then. An
+// expired registration is not found. The approval time is never before the creation time, which the table checks,
+// even when the clock went back.
+func (s *Service) MarkApprovedIn(ctx context.Context, tx *sql.Tx, id int64) error {
+	result, err := tx.ExecContext(
+		ctx,
+		"UPDATE plugin_registrations SET approved_at = COALESCE(approved_at, MAX(created_at, ?)) WHERE id = ? AND "+liveRows,
+		s.clock.Now().UTC().UnixMicro(),
+		id,
+		s.cutoff(),
+	)
+	if err != nil {
+		return fmt.Errorf("plugins: mark registration approved: %w", err)
+	}
 
-		changed, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("plugins: check approval: %w", err)
-		}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("plugins: check approval: %w", err)
+	}
 
-		if changed != 1 {
-			return ErrNotFound
-		}
+	if changed != 1 {
+		return ErrNotFound
+	}
 
-		return nil
-	})
+	return nil
 }
 
 func (s *Service) list(ctx context.Context, accountID int64) ([]Plugin, error) {

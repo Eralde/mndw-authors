@@ -27,3 +27,11 @@ submission. Build jobs an operator queued by hand stay as they are and belong to
 
 `0009_repository_checks.sql` records the check state and, when checks pass, the version and compatibility level of the
 entry. The entry and checked archives stay in the job folder; a checking row can be checked again after a restart.
+
+`0010_review_decisions.sql` records who approved or rejected a version (`decided_by`), the reason a rejection gave
+(`decision_reason`) and the hash of the archives the decision is for (`decision_hash`). The time is the submission's
+`closed_at`.
+
+A rule for the step that publishes: an approved version is published only if the hash of its archive rows (targets and
+checksums, as `archivesHash` in `internal/review` computes it) equals `decision_hash`, and the bytes of each archive on
+disk give the checksum of its row. A version whose archives changed after the approval is not published.

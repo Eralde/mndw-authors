@@ -17,6 +17,7 @@ import (
 
 	"github.com/eralde/mndw-authors/internal/clock"
 	"github.com/eralde/mndw-authors/internal/jobs"
+	"github.com/eralde/mndw-authors/internal/plugins"
 	"github.com/eralde/mndw-authors/internal/store"
 	"github.com/eralde/mndw-authors/internal/web"
 )
@@ -35,24 +36,27 @@ type Options struct {
 	Clock  clock.Clock
 	Logger *slog.Logger
 	Jobs   *jobs.Service
+	// Plugins keeps the name of an approved plugin and sends the letters of a decision.
+	Plugins *plugins.Service
 }
 
 // Service owns the review pages.
 type Service struct {
-	db    *store.Store
-	clock clock.Clock
-	log   *slog.Logger
-	jobs  *jobs.Service
-	site  *web.Server
+	db      *store.Store
+	clock   clock.Clock
+	log     *slog.Logger
+	jobs    *jobs.Service
+	plugins *plugins.Service
+	site    *web.Server
 }
 
 // New makes the service.
 func New(opts Options) (*Service, error) {
-	if opts.Store == nil || opts.Clock == nil || opts.Logger == nil || opts.Jobs == nil {
-		return nil, errors.New("review: a store, clock, logger and build queue are required")
+	if opts.Store == nil || opts.Clock == nil || opts.Logger == nil || opts.Jobs == nil || opts.Plugins == nil {
+		return nil, errors.New("review: a store, clock, logger, build queue and plugin service are required")
 	}
 
-	return &Service{db: opts.Store, clock: opts.Clock, log: opts.Logger, jobs: opts.Jobs}, nil
+	return &Service{db: opts.Store, clock: opts.Clock, log: opts.Logger, jobs: opts.Jobs, plugins: opts.Plugins}, nil
 }
 
 // Register adds the pages. Each is for a verified administrator only, the downloads too.
@@ -62,6 +66,9 @@ func (s *Service) Register(site *web.Server) {
 	site.Handle("GET /admin/submissions", web.RequireAdmin(http.HandlerFunc(s.getQueue)))
 	site.Handle("GET /admin/submissions/{id}", web.RequireAdmin(http.HandlerFunc(s.getPage)))
 	site.Handle("GET /admin/submissions/{id}/files/{name}", web.RequireAdmin(http.HandlerFunc(s.getFile)))
+	site.Handle("GET /admin/submissions/{id}/approve", web.RequireAdmin(http.HandlerFunc(s.getApprove)))
+	site.Handle("POST /admin/submissions/{id}/approve", web.RequireAdmin(http.HandlerFunc(s.postApprove)))
+	site.Handle("POST /admin/submissions/{id}/reject", web.RequireAdmin(http.HandlerFunc(s.postReject)))
 }
 
 // visible cuts author text to limit characters and shows what would be invisible or confusing as [U+XXXX]: controls,
@@ -106,30 +113,43 @@ func hidden(r rune) bool {
 // record is a submission as the review pages need it.
 type record struct {
 	id, jobID, accountID int64
+	registrationID       int64
 	plugin, source       string
 	folder, license, tag string
 	outcome, checkState  string
 	version, level       string
 	since                time.Time
 	authorName, authorID string
+	// What a decision left: who, when and why. Empty for a submission nobody decided.
+	deciderName, deciderID string
+	reason                 string
+	decidedAt              time.Time
+	commit                 string
+	authorBlocked          bool
 }
 
 const recordColumns = `s.id, s.job_id, s.account_id, s.plugin_name, s.source_url, s.folder, s.license, s.tag,
 	COALESCE(s.outcome, ''), s.check_state, s.check_version, s.check_level, COALESCE(j.finished_at, s.created_at),
-	COALESCE(a.display_name, ''), COALESCE(a.author_id, '')
-	FROM plugin_submissions s JOIN build_jobs j ON j.id = s.job_id LEFT JOIN accounts a ON a.id = s.account_id`
+	COALESCE(a.display_name, ''), COALESCE(a.author_id, ''), COALESCE(d.display_name, ''), COALESCE(d.author_id, ''),
+	s.decision_reason, COALESCE(s.closed_at, 0), j.commit_sha, COALESCE(a.is_blocked, 0), COALESCE(s.registration_id, 0)
+	FROM plugin_submissions s JOIN build_jobs j ON j.id = s.job_id LEFT JOIN accounts a ON a.id = s.account_id
+	LEFT JOIN accounts d ON d.id = s.decided_by`
 
 type scanner interface{ Scan(dest ...any) error }
 
 func scanRecord(row scanner) (record, error) {
 	var (
-		r     record
-		since int64
+		r              record
+		since, decided int64
+		blocked        int
 	)
 
 	err := row.Scan(&r.id, &r.jobID, &r.accountID, &r.plugin, &r.source, &r.folder, &r.license, &r.tag, &r.outcome,
-		&r.checkState, &r.version, &r.level, &since, &r.authorName, &r.authorID)
+		&r.checkState, &r.version, &r.level, &since, &r.authorName, &r.authorID, &r.deciderName, &r.deciderID, &r.reason,
+		&decided, &r.commit, &blocked, &r.registrationID)
+	r.authorBlocked = blocked == 1
 	r.since = time.UnixMicro(since).UTC()
+	r.decidedAt = time.UnixMicro(decided).UTC()
 
 	return r, err
 }
@@ -170,6 +190,7 @@ type queueRow struct {
 	Version string
 	Level   string
 	Author  string
+	Blocked bool
 	Wait    age
 }
 
@@ -209,6 +230,7 @@ func (s *Service) getQueue(w http.ResponseWriter, r *http.Request) {
 			Version: visible(rec.version, maxName),
 			Level:   visible(rec.level, maxName),
 			Author:  visible(rec.authorName, maxName),
+			Blocked: rec.authorBlocked,
 			Wait:    ageOf(s.clock.Now().Sub(rec.since)),
 		})
 	}

@@ -45,6 +45,7 @@ a {
 
 .stacked input,
 .stacked select,
+.stacked textarea,
 .stacked button {
   max-width: 100%;
   font: inherit;
@@ -52,7 +53,8 @@ a {
 
 .stacked input[type="text"],
 .stacked input[type="url"],
-.stacked select {
+.stacked select,
+.stacked textarea {
   display: block;
   box-sizing: border-box;
   width: 100%;
@@ -100,6 +102,12 @@ a {
 }
 
 dd {
+  overflow-wrap: anywhere;
+}
+
+.reason {
+  margin-top: 0;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 

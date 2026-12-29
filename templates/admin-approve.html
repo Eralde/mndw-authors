@@ -1,0 +1,24 @@
+{{define "content"}}<div class="wide-page"><h1>{{.Title}}</h1>
+{{with .Data}}
+<p>{{$.T "review.confirm_text"}}</p>
+<dl>
+<dt>{{$.T "review.col_plugin"}}</dt><dd>{{.Plugin}}</dd>
+<dt>{{$.T "review.col_version"}}</dt><dd>{{.Version}}</dd>
+<dt>{{$.T "review.author"}}</dt><dd>{{.Author}}</dd>
+<dt>{{$.T "submission.commit"}}</dt><dd><code>{{.Commit}}</code></dd>
+</dl>
+{{template "redboxes" $}}
+{{if not .AnyBox}}<p class="calm">{{$.T "review.no_marks"}}</p>{{end}}
+{{if .CodeChangesCut}}<p class="field-help">{{$.T "review.changes_cut"}}</p>{{end}}
+{{if not .ManifestFailed}}<p><strong>{{$.T "review.confirm_raising" .Raising}}</strong></p>{{end}}
+{{if .CanApprove}}<p class="field-help">{{$.T "review.confirm_bound"}}</p>{{end}}
+{{if .CanApprove}}<form method="post" action="/admin/submissions/{{.ID}}/approve" class="stacked">
+<input type="hidden" name="csrf_token" value="{{$.CSRF}}">
+<input type="hidden" name="commit" value="{{.Commit}}">
+<input type="hidden" name="archives" value="{{.Hash}}">
+<button type="submit">{{$.T "review.confirm_button"}}</button>
+</form>{{end}}
+<p><a href="/admin/submissions/{{.ID}}">{{$.T "review.confirm_back"}}</a></p>
+{{end}}
+</div>
+{{end}}
