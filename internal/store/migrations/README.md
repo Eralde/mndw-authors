@@ -24,3 +24,6 @@ service never opens one.
 given back), the address, folder, license and tag as they were at that moment, the letter language, the build job, and
 the submission's own end (`outcome` and `closed_at`, empty while it is open). A unique index lets a plugin have one open
 submission. Build jobs an operator queued by hand stay as they are and belong to nobody.
+
+`0009_repository_checks.sql` records the check state and, when checks pass, the version and compatibility level of the
+entry. The entry and checked archives stay in the job folder; a checking row can be checked again after a restart.

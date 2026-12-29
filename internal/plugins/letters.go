@@ -76,7 +76,17 @@ func (s *Service) sendEnded(ctx context.Context, list []ended) {
 
 		tr := s.catalog.Translator(e.Lang)
 
-		s.send(ctx, "build failed", e.AccountID, e.Lang, "letter.failed.subject", "letter.failed.first",
+		subjectKey := "letter.failed.subject"
+		textKey := "letter.failed.first"
+		kind := "build failed"
+
+		if checkCode(e.Code) {
+			subjectKey = "letter.check-failed.subject"
+			textKey = "letter.check-failed.first"
+			kind = "check failed"
+		}
+
+		s.send(ctx, kind, e.AccountID, e.Lang, subjectKey, textKey,
 			e.Tag, e.Name, tr.T(codeKey(e.Code)), s.submissionURL(e.PluginID, e.ID))
 	}
 }

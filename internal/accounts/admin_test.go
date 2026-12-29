@@ -704,6 +704,97 @@ func TestManagementDeleteAndExportStayAddressScoped(t *testing.T) {
 	}
 }
 
+func TestAccountExportIncludesRepositoryCheckResults(t *testing.T) {
+	env, service := newEnv(t, testOptions{dev: true})
+
+	newAuthor(t, env, "checks@example.org", "Check Owner", "check-owner")
+
+	var accountID int64
+
+	if err := env.Store.DB().QueryRowContext(t.Context(), "SELECT id FROM accounts WHERE author_id = ?", "check-owner").Scan(&accountID); err != nil {
+		t.Fatal(err)
+	}
+
+	result, err := env.Store.DB().ExecContext(t.Context(),
+		`INSERT INTO plugin_registrations (account_id, name, name_fold, source_url, folder, license, created_at, updated_at)
+		VALUES (?, 'sample-widget', 'sample-widget', 'https://source.example.org/repo', 'plugins/sample', 'MIT', 100, 100)`,
+		accountID,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	registrationID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, row := range []struct {
+		state, version, level, code, outcome string
+	}{
+		{state: "waiting-review", version: "1.2.3", level: "0.8"},
+		{state: "check-failed", code: "check-archive-invalid", outcome: "failed"},
+	} {
+		job, insertErr := env.Store.DB().ExecContext(t.Context(),
+			`INSERT INTO build_jobs (state, source_url, tag, folder, created_at) VALUES ('succeeded',
+			'https://source.example.org/repo', 'v1.2.3', 'plugins/sample', 100)`,
+		)
+
+		if insertErr != nil {
+			t.Fatal(insertErr)
+		}
+
+		jobID, idErr := job.LastInsertId()
+
+		if idErr != nil {
+			t.Fatal(idErr)
+		}
+
+		var outcome, closed any
+
+		if row.outcome != "" {
+			outcome = row.outcome
+			closed = int64(200)
+		}
+
+		if _, insertErr = env.Store.DB().ExecContext(t.Context(),
+			`INSERT INTO plugin_submissions (account_id, registration_id, plugin_name, source_url, folder, license, tag, lang,
+			job_id, created_at, outcome, closed_at, check_state, check_code, check_version, check_level)
+			VALUES (?, ?, 'sample-widget', 'https://source.example.org/repo', 'plugins/sample', 'MIT', 'v1.2.3', 'en',
+			?, 100, ?, ?, ?, ?, ?, ?)`,
+			accountID,
+			registrationID,
+			jobID,
+			outcome,
+			closed,
+			row.state,
+			row.code,
+			row.version,
+			row.level,
+		); insertErr != nil {
+			t.Fatal(insertErr)
+		}
+	}
+
+	_, data, err := service.management.ExportAccount(t.Context(), "check-owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var exported accountExport
+
+	if err = json.Unmarshal(data, &exported); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(exported.PluginSubmissions) != 2 || exported.PluginSubmissions[0].CheckState != "waiting-review" ||
+		exported.PluginSubmissions[0].CheckedVersion != "1.2.3" || exported.PluginSubmissions[0].CheckLevel != "0.8" ||
+		exported.PluginSubmissions[1].CheckState != "check-failed" ||
+		exported.PluginSubmissions[1].CheckCode != "check-archive-invalid" {
+		t.Fatalf("the export keeps check state, reason, version and level: %+v", exported.PluginSubmissions)
+	}
+}
+
 func TestDeleteAndExportKeepPipeAndTaggedAddressesSeparate(t *testing.T) {
 	env, service := newEnv(t, testOptions{})
 

@@ -992,10 +992,10 @@ func TestDeleteInRemovesJobsArchivesAndFolders(t *testing.T) {
 	}
 }
 
-func TestFailureCodesAreTheThirtyTwoOfTheTable(t *testing.T) {
+func TestFailureCodesAreTheThirtyOneOfTheTable(t *testing.T) {
 	codes := FailureCodes()
 
-	if len(codes) != 32 || !slices.IsSorted(codes) || len(slices.Compact(slices.Clone(codes))) != 32 {
+	if len(codes) != 31 || !slices.IsSorted(codes) || len(slices.Compact(slices.Clone(codes))) != 31 {
 		t.Fatalf("got %d codes: %v", len(codes), codes)
 	}
 }

@@ -1,11 +1,15 @@
 package plugins
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -25,11 +29,12 @@ const testCommit = "0123456789abcdef0123456789abcdef01234567"
 
 type submitEnv struct {
 	*webtest.Env
-	svc     *Service
-	jobs    *jobs.Service
-	account *int64
-	files   string
-	dir     string
+	svc      *Service
+	jobs     *jobs.Service
+	account  *int64
+	files    string
+	dir      string
+	uploadID int
 }
 
 type envChange func(*Options, *jobs.Options)
@@ -142,7 +147,8 @@ func (e *submitEnv) take(t *testing.T) *jobs.Lease {
 func (e *submitEnv) upload(t *testing.T, content string) *jobs.Upload {
 	t.Helper()
 
-	path := filepath.Join(e.files, fmt.Sprintf("up-%d", len(content)+int(e.Clock.Now().UnixNano()%1000)))
+	e.uploadID++
+	path := filepath.Join(e.files, fmt.Sprintf("up-%d", e.uploadID))
 
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -172,28 +178,211 @@ func (e *submitEnv) fail(t *testing.T, code jobs.Code, log string) {
 func (e *submitEnv) succeed(t *testing.T, log string) {
 	t.Helper()
 
+	archives := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	e.finishSuccess(t, log, testCommit, "1.0.0", archives.entry, archives.bytes)
+}
+
+func (e *submitEnv) finishSuccess(
+	t *testing.T,
+	log, commit, version string,
+	entry []byte,
+	archives map[string][]byte,
+) {
+	e.finishSuccessNamed(t, "sample-widget", log, commit, version, entry, archives)
+}
+
+func (e *submitEnv) finishSuccessNamed(
+	t *testing.T,
+	pluginName, log, commit, version string,
+	entry []byte,
+	archives map[string][]byte,
+) {
+	t.Helper()
+
 	lease := e.take(t)
 
-	if err := e.jobs.Heartbeat(t.Context(), lease.Spec.ID, lease.Token, jobs.Progress{Stage: jobs.StageBuilding, Commit: testCommit, Log: log}); err != nil {
+	if err := e.jobs.Heartbeat(t.Context(), lease.Spec.ID, lease.Token, jobs.Progress{Stage: jobs.StageBuilding, Commit: commit, Log: log}); err != nil {
 		t.Fatal(err)
 	}
 
 	result := jobs.Result{
 		OK:            true,
-		Commit:        testCommit,
+		Commit:        commit,
 		Snapshot:      e.upload(t, "snapshot"),
-		Entry:         e.upload(t, `{}`),
-		PluginName:    "sample-widget",
-		PluginVersion: "1.0.0",
+		Entry:         e.upload(t, string(entry)),
+		PluginName:    pluginName,
+		PluginVersion: version,
 	}
 
-	for i, target := range jobs.ArchiveTargets {
-		result.Archives = append(result.Archives, jobs.ArchiveUpload{Target: target, Upload: e.upload(t, strings.Repeat("z", 100*(i+1)))})
+	for _, target := range jobs.ArchiveTargets {
+		if data, ok := archives[target]; ok {
+			result.Archives = append(result.Archives, jobs.ArchiveUpload{Target: target, Upload: e.upload(t, string(data))})
+		}
+	}
+
+	if data, ok := archives[""]; ok {
+		result.Archives = append(result.Archives, jobs.ArchiveUpload{Upload: e.upload(t, string(data))})
 	}
 
 	if err := e.jobs.Finish(t.Context(), lease.Spec.ID, lease.Token, result); err != nil {
 		t.Fatal(err)
 	}
+}
+
+type archiveFixture struct {
+	entry []byte
+	bytes map[string][]byte
+}
+
+func checkedArchives(t *testing.T, name, version, level string, targets []string) archiveFixture {
+	t.Helper()
+
+	manifest, err := json.Marshal(map[string]string{"name": name, "version": version})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result := archiveFixture{bytes: make(map[string][]byte, len(targets))}
+	declarations := make(map[string]map[string]any, len(targets))
+
+	for _, rawTarget := range targets {
+		target := rawTarget
+		entryTarget := rawTarget
+
+		if target == "" {
+			entryTarget = "any"
+		}
+
+		var archive bytes.Buffer
+		writer := zip.NewWriter(&archive)
+
+		for path, content := range map[string][]byte{"manifest.json": manifest, "mndw.lock.json": []byte(`{"sdkVersion":"0.8.0"}`)} {
+			file, createErr := writer.Create(path)
+
+			if createErr != nil {
+				t.Fatal(createErr)
+			}
+
+			if _, writeErr := file.Write(content); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+		}
+
+		if err = writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		data := archive.Bytes()
+		sum := sha256.Sum256(data)
+		result.bytes[target] = data
+		declarations[entryTarget] = map[string]any{
+			"path":   fmt.Sprintf("versions/%s/%s.zip", version, target),
+			"size":   len(data),
+			"sha256": hex.EncodeToString(sum[:]),
+		}
+	}
+
+	entry, err := json.Marshal(map[string]any{
+		"version":  version,
+		"mndw":     level,
+		"manifest": json.RawMessage(manifest),
+		"texts": map[string]any{
+			"en": map[string]string{"label": "Sample"},
+			"ru": map[string]string{"label": "Пример"},
+		},
+		"archives": declarations,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	result.entry = entry
+
+	return result
+}
+
+func replaceFixtureArchive(t *testing.T, fixture *archiveFixture, target string, data []byte, updateDeclaration bool) {
+	t.Helper()
+
+	fixture.bytes[target] = data
+
+	if !updateDeclaration {
+		return
+	}
+
+	entry := map[string]json.RawMessage{}
+
+	if err := json.Unmarshal(fixture.entry, &entry); err != nil {
+		t.Fatal(err)
+	}
+
+	declarations := map[string]map[string]any{}
+
+	if err := json.Unmarshal(entry["archives"], &declarations); err != nil {
+		t.Fatal(err)
+	}
+
+	declaration, ok := declarations[target]
+
+	if !ok {
+		t.Fatalf("archive target %q is not in the fixture", target)
+	}
+
+	sum := sha256.Sum256(data)
+	declaration["size"] = len(data)
+	declaration["sha256"] = hex.EncodeToString(sum[:])
+
+	encoded, err := json.Marshal(declarations)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entry["archives"] = encoded
+
+	encoded, err = json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fixture.entry = encoded
+}
+
+func changeFixtureArchiveHash(t *testing.T, fixture *archiveFixture, target, hash string) {
+	t.Helper()
+
+	entry := map[string]json.RawMessage{}
+
+	if err := json.Unmarshal(fixture.entry, &entry); err != nil {
+		t.Fatal(err)
+	}
+
+	declarations := map[string]map[string]any{}
+
+	if err := json.Unmarshal(entry["archives"], &declarations); err != nil {
+		t.Fatal(err)
+	}
+
+	declaration, ok := declarations[target]
+
+	if !ok {
+		t.Fatalf("archive target %q is not in the fixture", target)
+	}
+
+	declaration["sha256"] = hash
+	encoded, err := json.Marshal(declarations)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entry["archives"] = encoded
+
+	encoded, err = json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fixture.entry = encoded
 }
 
 func (e *submitEnv) state(t *testing.T, accountID, plugin, id int64) Submission {
@@ -257,13 +446,18 @@ func TestSubmissionStatesFollowTheJobAndTheOutcome(t *testing.T) {
 	}
 
 	// Succeed with the lease already held: the same job moves on to built.
+	archives := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
 	result := jobs.Result{
-		OK: true, Commit: testCommit, Snapshot: env.upload(t, "snapshot"), Entry: env.upload(t, `{}`),
-		PluginName: "sample-widget", PluginVersion: "1.0.0",
+		OK:            true,
+		Commit:        testCommit,
+		Snapshot:      env.upload(t, "snapshot"),
+		Entry:         env.upload(t, string(archives.entry)),
+		PluginName:    "sample-widget",
+		PluginVersion: "1.0.0",
 	}
 
 	for _, target := range jobs.ArchiveTargets {
-		result.Archives = append(result.Archives, jobs.ArchiveUpload{Target: target, Upload: env.upload(t, "archive-"+target)})
+		result.Archives = append(result.Archives, jobs.ArchiveUpload{Target: target, Upload: env.upload(t, string(archives.bytes[target]))})
 	}
 
 	if err := env.jobs.Finish(t.Context(), lease.Spec.ID, lease.Token, result); err != nil {
@@ -272,12 +466,21 @@ func TestSubmissionStatesFollowTheJobAndTheOutcome(t *testing.T) {
 
 	built := read()
 
-	if built.State != StateBuilt || len(built.Archives) != 3 || built.Archives[0].Target != "aarch64" {
-		t.Fatalf("a good result is built, with its archives: %+v", built)
+	if built.State != StateChecking || len(built.Archives) != 0 {
+		t.Fatalf("a good result starts checking before exposing checked archives: %+v", built)
 	}
 
-	if !built.State.Open() || built.State.Live() {
-		t.Fatal("a built submission is still open and no longer live")
+	if !built.State.Open() || !built.State.Live() {
+		t.Fatal("a successful build remains open while its archives are checked")
+	}
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := read(); got.State != StateWaitingReview || !got.State.Open() || got.State.Live() || len(got.Archives) != 3 ||
+		got.Archives[0].Target != "aarch64" {
+		t.Fatalf("a checked result waits for review and stays open: %+v", got)
 	}
 
 	for _, step := range []struct {
@@ -285,8 +488,8 @@ func TestSubmissionStatesFollowTheJobAndTheOutcome(t *testing.T) {
 		do   func() error
 		want SubmissionState
 	}{
-		{"settling a built submission changes nothing", func() error { return env.svc.Settle(t.Context()) }, StateBuilt},
-		{"canceling closes a built submission without a job to stop", func() error { return env.svc.cancel(t.Context(), 1, plugin, id) }, StateCanceled},
+		{"settling a checked submission changes nothing", func() error { return env.svc.Settle(t.Context()) }, StateWaitingReview},
+		{"canceling closes a checked submission without a job to stop", func() error { return env.svc.cancel(t.Context(), 1, plugin, id) }, StateCanceled},
 		{"canceling a canceled submission changes nothing", func() error { return env.svc.cancel(t.Context(), 1, plugin, id) }, StateCanceled},
 		{"settling a canceled submission changes nothing", func() error { return env.svc.Settle(t.Context()) }, StateCanceled},
 	} {
@@ -308,20 +511,26 @@ func TestSubmissionStatesFollowTheJobAndTheOutcome(t *testing.T) {
 // combinations of a job that failed and an outcome.
 func TestStateOfTable(t *testing.T) {
 	for _, row := range []struct {
-		outcome string
-		job     jobs.State
-		stage   jobs.Stage
-		code    jobs.Code
-		want    SubmissionState
+		outcome    string
+		checkState string
+		job        jobs.State
+		stage      jobs.Stage
+		code       jobs.Code
+		want       SubmissionState
 	}{
-		{"", jobs.StateFailed, "", jobs.CodeBuildFailed, StateFailed},
-		{"", jobs.StateFailed, "", jobs.CodeCanceled, StateCanceled},
-		{"failed", jobs.StateFailed, "", jobs.CodeBuilderLost, StateFailed},
-		{"canceled", jobs.StateFailed, "", jobs.CodeCanceled, StateCanceled},
-		{"canceled", jobs.StateSucceeded, "", "", StateCanceled},
-		{"canceled", jobs.StateRunning, jobs.StageBuilding, "", StateCanceled},
+		{"", "", jobs.StateFailed, "", jobs.CodeBuildFailed, StateFailed},
+		{"", "", jobs.StateFailed, "", jobs.CodeCanceled, StateCanceled},
+		{"failed", "", jobs.StateFailed, "", jobs.CodeBuilderLost, StateFailed},
+		{"canceled", "", jobs.StateFailed, "", jobs.CodeCanceled, StateCanceled},
+		{"canceled", "", jobs.StateSucceeded, "", "", StateCanceled},
+		{"canceled", "", jobs.StateRunning, jobs.StageBuilding, "", StateCanceled},
+		{"", "", jobs.StateRunning, jobs.StageChecking, "", StateChecking},
+		{"", "checking", jobs.StateSucceeded, "", "", StateChecking},
+		{"", "waiting-review", jobs.StateSucceeded, "", "", StateWaitingReview},
+		{"failed", "check-failed", jobs.StateSucceeded, "", jobs.CodeCheckArchiveInvalid, StateCheckFailed},
+		{"", "", jobs.StateFailed, "", jobs.CodeCheckInvalid, StateCheckFailed},
 	} {
-		if got := stateOf(row.outcome, row.job, row.stage, row.code); got != row.want {
+		if got := stateOf(row.outcome, row.checkState, row.job, row.stage, row.code); got != row.want {
 			t.Errorf("outcome %q, job %s/%s/%s: got %s, want %s", row.outcome, row.job, row.stage, row.code, got, row.want)
 		}
 	}
@@ -353,7 +562,7 @@ func TestEveryFailureCodeHasARuleAndTextsInBothLanguages(t *testing.T) {
 		t.Errorf("the table of tag rules names %d codes, the queue has %d", len(tagAgain), len(jobs.FailureCodes()))
 	}
 
-	for _, state := range []SubmissionState{StateQueued, StateFetching, StateBuilding, StateBuilt, StateFailed, StateCanceled} {
+	for _, state := range []SubmissionState{StateQueued, StateFetching, StateBuilding, StateChecking, StateWaitingReview, StateFailed, StateCheckFailed, StateCanceled} {
 		for _, prefix := range []string{"submission.state.", "submission.what."} {
 			if text := env.Catalog.Translator("ru").T(prefix + string(state)); text == prefix+string(state) {
 				t.Errorf("state %s has no text %s", state, prefix)
@@ -381,6 +590,8 @@ var retryable = map[jobs.Code]bool{
 	jobs.CodeFolderNotFound:     true,
 	jobs.CodeTimeLimit:          true,
 	jobs.CodeDependenciesFailed: true,
+	jobs.CodeCheckError:         true,
+	jobs.CodeCheckTimeLimit:     true,
 }
 
 // The same tag again: a failure outside the commit leaves the tag free, a failure of the plugin spends it, a canceled
@@ -409,6 +620,539 @@ func TestTheSameTagAgainAfterEveryKindOfFailure(t *testing.T) {
 				t.Fatalf("a new tag is always accepted after %s: %v", code, err)
 			}
 		})
+	}
+}
+
+func TestCheckSubmittableUsesTheServiceCheckCode(t *testing.T) {
+	env := newSubmitEnv(t, func(o *Options, _ *jobs.Options) { o.SubmissionsPerDay = 100 })
+	var log bytes.Buffer
+	env.svc.log = slog.New(slog.NewTextHandler(&log, nil))
+
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	archives := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", archives.entry, archives.bytes)
+
+	var jobID int64
+
+	if err := env.Store.DB().QueryRowContext(t.Context(), "SELECT job_id FROM plugin_submissions WHERE id = ?", id).Scan(&jobID); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(filepath.Join(env.dir, fmt.Sprintf("%d", jobID), "entry.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if failed := env.state(t, 1, plugin, id); failed.State != StateCheckFailed || failed.Code != jobs.CodeCheckError {
+		t.Fatalf("the missing service artifact fails checking with a retryable service code: %+v", failed)
+	}
+
+	if text := log.String(); !strings.Contains(text, fmt.Sprintf("submission_id=%d", id)) || !strings.Contains(text, "code=check-error") ||
+		!strings.Contains(text, "entry.json") {
+		t.Fatalf("the service logs the submission, code and reason: %s", text)
+	}
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := len(env.lettersTo(t, "did not pass the check")); got != 1 {
+		t.Fatalf("a failed check sends one failure letter even when settled again, got %d", got)
+	}
+
+	letter := env.lettersTo(t, "did not pass the check")[0]
+
+	if !strings.Contains(letter.Text, "Tag v1.0.0 of your plugin sample-widget was built") ||
+		!strings.Contains(letter.Text, env.Catalog.Translator("en").T(codeKey(jobs.CodeCheckError))) {
+		t.Fatalf("the check letter says archives failed after a successful build: %+v", letter)
+	}
+
+	if _, err := env.svc.submit(t.Context(), 1, plugin, "v1.0.0", "en"); err != nil {
+		t.Fatalf("the service check code controls whether the same tag can be retried: %v", err)
+	}
+}
+
+func TestCheckReadyContinuesAfterOneSubmissionHasAServiceError(t *testing.T) {
+	env := newSubmitEnv(t)
+	var log bytes.Buffer
+	env.svc.log = slog.New(slog.NewTextHandler(&log, nil))
+
+	firstPlugin := env.register(t, 1, "sample-widget")
+	secondPlugin := env.register(t, 1, "second-widget")
+	first := env.submit(t, 1, firstPlugin, "v1.0.0")
+	second := env.submit(t, 1, secondPlugin, "v1.0.0")
+	firstFixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+	secondFixture := checkedArchives(t, "second-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccessNamed(t, "sample-widget", "", testCommit, "1.0.0", firstFixture.entry, firstFixture.bytes)
+	env.finishSuccessNamed(t, "second-widget", "", testCommit, "1.0.0", secondFixture.entry, secondFixture.bytes)
+
+	trigger := fmt.Sprintf(`CREATE TRIGGER fail_first_check BEFORE UPDATE OF check_state ON plugin_submissions
+WHEN NEW.id = %d AND NEW.check_state = 'waiting-review'
+BEGIN SELECT RAISE(FAIL, 'injected service error'); END;`, first)
+
+	if _, err := env.Store.DB().ExecContext(t.Context(), trigger); err != nil {
+		t.Fatal(err)
+	}
+
+	err := env.svc.checkReady(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "injected service error") {
+		t.Fatalf("the first service error is returned: %v", err)
+	}
+
+	if got := env.state(t, 1, firstPlugin, first); got.State != StateChecking {
+		t.Fatalf("the failed update leaves its submission for recovery: %+v", got)
+	}
+
+	if got := env.state(t, 1, secondPlugin, second); got.State != StateWaitingReview {
+		t.Fatalf("later submissions are checked despite an earlier service error: %+v", got)
+	}
+
+	if text := log.String(); !strings.Contains(text, fmt.Sprintf("submission_id=%d", first)) || !strings.Contains(text, "injected service error") {
+		t.Fatalf("the service error is logged with its submission id: %s", text)
+	}
+}
+
+func TestCheckRejectsAnArchiveThatDoesNotMatchItsEntry(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+	different := checkedArchives(t, "sample-widget", "9.0.0", "0.8", []string{"aarch64"})
+
+	replaceFixtureArchive(t, &fixture, "aarch64", different.bytes["aarch64"], true)
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateCheckFailed || got.Code != jobs.CodeCheckArchiveInvalid {
+		t.Fatalf("an archive whose manifest differs from the entry is refused: %+v", got)
+	}
+}
+
+func TestCheckRejectsAnEntryWithAnUnknownArchiveTarget(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	entry := map[string]json.RawMessage{}
+
+	if err := json.Unmarshal(fixture.entry, &entry); err != nil {
+		t.Fatal(err)
+	}
+
+	declarations := map[string]json.RawMessage{}
+
+	if err := json.Unmarshal(entry["archives"], &declarations); err != nil {
+		t.Fatal(err)
+	}
+
+	declarations["unknown"] = declarations["aarch64"]
+	encoded, err := json.Marshal(declarations)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	entry["archives"] = encoded
+	fixture.entry, err = json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateCheckFailed || got.Code != jobs.CodeCheckInvalid {
+		t.Fatalf("the service rejects an unknown target: %+v", got)
+	}
+}
+
+func TestCheckRejectsAnotherPluginName(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "other-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateCheckFailed || got.Code != jobs.CodeCheckNameMismatch {
+		t.Fatalf("an entry for another name is refused: %+v", got)
+	}
+}
+
+func TestCheckTreatsAStoredHashMismatchAsAServiceError(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	changeFixtureArchiveHash(t, &fixture, "aarch64", strings.Repeat("0", 64))
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateCheckFailed || got.Code != jobs.CodeCheckError {
+		t.Fatalf("a stored archive with a different digest is a service error: %+v", got)
+	}
+}
+
+func TestCheckRequiresANewerVersionAtItsOwnLevel(t *testing.T) {
+	for _, row := range []struct {
+		name, version, level string
+		code                 jobs.Code
+	}{
+		{name: "equal on the same level", version: "2.0.0", level: "0.8", code: jobs.CodeCheckVersionNotNew},
+		{name: "lower on the same level", version: "1.9.9", level: "0.8", code: jobs.CodeCheckVersionNotNew},
+		{name: "lower on another level", version: "1.0.0", level: "0.7"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			env := newSubmitEnv(t)
+			plugin := env.register(t, 1, "sample-widget")
+			first := env.submit(t, 1, plugin, "v2.0.0")
+			fixture := checkedArchives(t, "sample-widget", "2.0.0", "0.8", jobs.ArchiveTargets)
+
+			env.finishSuccess(t, "", testCommit, "2.0.0", fixture.entry, fixture.bytes)
+
+			if err := env.svc.Settle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := env.svc.cancel(t.Context(), 1, plugin, first); err != nil {
+				t.Fatal(err)
+			}
+
+			second := env.submit(t, 1, plugin, "v2.1.0")
+
+			if _, err := env.Store.DB().ExecContext(t.Context(),
+				"UPDATE plugin_submissions SET check_state = 'approved', outcome = 'approved', closed_at = ? WHERE id = ?",
+				env.Clock.Now().UTC().UnixMicro(), first); err != nil {
+				t.Fatal(err)
+			}
+
+			fixture = checkedArchives(t, "sample-widget", row.version, row.level, jobs.ArchiveTargets)
+
+			env.finishSuccess(t, "", testCommit, row.version, fixture.entry, fixture.bytes)
+
+			if err := env.svc.Settle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			got := env.state(t, 1, plugin, second)
+
+			if row.code == jobs.CodeNone && (got.State != StateWaitingReview || len(got.Archives) != 3) {
+				t.Fatalf("a lower version on another level is accepted: %+v", got)
+			}
+
+			if row.code != jobs.CodeNone && (got.State != StateCheckFailed || got.Code != row.code) {
+				t.Fatalf("%s is refused: %+v", row.name, got)
+			}
+		})
+	}
+}
+
+func TestVersionNumbersCountOnlyWaitingAndApprovedSubmissions(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	version, err := parseVersionEntry(fixture.entry, checkedSubmission{
+		name: "sample-widget", source: "https://source.example.org/repo", folder: "plugins/sample-widget", license: "MIT", commit: testCommit,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if newer, checkErr := env.svc.versionIsNew(t.Context(), "sample-widget", version); checkErr != nil || newer {
+		t.Fatalf("a waiting version reserves its number: newer %v, error %v", newer, checkErr)
+	}
+
+	if err = env.svc.cancel(t.Context(), 1, plugin, id); err != nil {
+		t.Fatal(err)
+	}
+
+	if newer, checkErr := env.svc.versionIsNew(t.Context(), "sample-widget", version); checkErr != nil || !newer {
+		t.Fatalf("a canceled waiting version frees its number: newer %v, error %v", newer, checkErr)
+	}
+
+	if _, err = env.Store.DB().ExecContext(t.Context(),
+		"UPDATE plugin_submissions SET check_state = 'approved', outcome = 'approved' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+
+	if newer, checkErr := env.svc.versionIsNew(t.Context(), "sample-widget", version); checkErr != nil || newer {
+		t.Fatalf("an approved version reserves its number: newer %v, error %v", newer, checkErr)
+	}
+
+	if _, err = env.Store.DB().ExecContext(t.Context(),
+		"UPDATE plugin_submissions SET check_state = 'rejected', outcome = 'rejected' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+
+	if newer, checkErr := env.svc.versionIsNew(t.Context(), "sample-widget", version); checkErr != nil || !newer {
+		t.Fatalf("a rejected version does not reserve its number: newer %v, error %v", newer, checkErr)
+	}
+}
+
+func TestCompareVersionsUsesSemanticVersionOrder(t *testing.T) {
+	for _, row := range []struct {
+		left, right string
+		want        int
+	}{
+		{"1.0.0-rc.1", "1.0.0", -1},
+		{"1.10.0", "1.9.0", 1},
+		{"1.0.0-rc.10", "1.0.0-rc.2", 1},
+		{"1.0.0+build.2", "1.0.0+build.1", 0},
+	} {
+		if got := compareVersions(row.left, row.right); got != row.want {
+			t.Errorf("compareVersions(%q, %q) = %d, want %d", row.left, row.right, got, row.want)
+		}
+	}
+}
+
+func TestCheckRejectsJobMetadataThatDiffersFromEntry(t *testing.T) {
+	for name, tc := range map[string]struct {
+		jobName    string
+		jobVersion string
+		want       jobs.Code
+	}{
+		"job name":    {jobName: "other-widget", jobVersion: "1.0.0", want: jobs.CodeCheckNameMismatch},
+		"job version": {jobName: "sample-widget", jobVersion: "1.0.1", want: jobs.CodeCheckArchiveInvalid},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newSubmitEnv(t)
+			plugin := env.register(t, 1, "sample-widget")
+			id := env.submit(t, 1, plugin, "v1.0.0")
+			fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+			env.finishSuccessNamed(t, tc.jobName, "", testCommit, tc.jobVersion, fixture.entry, fixture.bytes)
+
+			if err := env.svc.Settle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := env.state(t, 1, plugin, id); got.State != StateCheckFailed || got.Code != tc.want {
+				t.Fatalf("job metadata mismatch is refused: %+v", got)
+			}
+		})
+	}
+}
+
+func TestCheckRejectsAnUnsupportedOrOversizedVersion(t *testing.T) {
+	longVersion := "1." + strings.Repeat("1", 65) + ".0"
+	longLevel := "0." + strings.Repeat("1", 32)
+
+	for name, tc := range map[string]struct {
+		version string
+		level   string
+	}{
+		"level above the build image":       {version: "1.0.0", level: "0.9"},
+		"level exceeds its storage limit":   {version: "1.0.0", level: longLevel},
+		"version exceeds its storage limit": {version: longVersion, level: "0.8"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newSubmitEnv(t)
+			plugin := env.register(t, 1, "sample-widget")
+			id := env.submit(t, 1, plugin, "v1.0.0")
+			fixture := checkedArchives(t, "sample-widget", tc.version, tc.level, jobs.ArchiveTargets)
+
+			env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+			if err := env.svc.Settle(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := env.state(t, 1, plugin, id); got.State != StateCheckFailed || got.Code != jobs.CodeCheckInvalid {
+				t.Fatalf("unsupported or oversized version is refused before storage: %+v", got)
+			}
+		})
+	}
+}
+
+func TestCanceledCheckDoesNotReserveItsVersion(t *testing.T) {
+	env := newSubmitEnv(t, func(o *Options, _ *jobs.Options) { o.SubmissionsPerDay = 100 })
+	plugin := env.register(t, 1, "sample-widget")
+	first := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.svc.cancel(t.Context(), 1, plugin, first); err != nil {
+		t.Fatal(err)
+	}
+
+	second := env.submit(t, 1, plugin, "v1.0.1")
+	fixture = checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, second); got.State != StateWaitingReview {
+		t.Fatalf("canceling a waiting submission frees its version number: %+v", got)
+	}
+}
+
+func TestCancelDuringCheckWinsAgainstAFailedCheck(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if _, err := env.Store.DB().ExecContext(t.Context(), "UPDATE plugin_submissions SET check_state = 'checking' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.svc.cancel(t.Context(), 1, plugin, id); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.svc.failCheck(t.Context(), checkedSubmission{id: id}, jobs.CodeCheckInvalid); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateCanceled || len(env.lettersTo(t, "did not pass the check")) != 0 {
+		t.Fatalf("a cancellation committed during checking stays canceled without a failure letter: %+v", got)
+	}
+}
+
+func TestCheckGivesUpAfterOneHourAndAllowsTheSameTag(t *testing.T) {
+	env := newSubmitEnv(t, func(o *Options, _ *jobs.Options) { o.SubmissionsPerDay = 100 })
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if _, err := env.Store.DB().ExecContext(t.Context(), "UPDATE plugin_submissions SET check_state = 'checking' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+
+	env.Clock.Advance(checkTimeout)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateCheckFailed || got.Code != jobs.CodeCheckError {
+		t.Fatalf("a stuck check ends as a retryable service error: %+v", got)
+	}
+
+	if _, err := env.svc.submit(t.Context(), 1, plugin, "v1.0.0", "en"); err != nil {
+		t.Fatalf("the same tag can be submitted after a stuck check: %v", err)
+	}
+}
+
+func TestCheckRejectsATagThatMovedToAnotherCommit(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	first := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.svc.cancel(t.Context(), 1, plugin, first); err != nil {
+		t.Fatal(err)
+	}
+
+	second := env.submit(t, 1, plugin, "v1.0.0")
+	commit := "abcdef0123456789abcdef0123456789abcdef01"
+	fixture = checkedArchives(t, "sample-widget", "1.0.1", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "", commit, "1.0.1", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, second); got.State != StateCheckFailed || got.Code != jobs.CodeCheckTagMoved {
+		t.Fatalf("a previously checked tag cannot point to another commit: %+v", got)
+	}
+}
+
+func TestCheckingResumesBeforeAndAfterTheCheckedFilesWereKept(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	env.finishSuccess(t, "built", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	var jobID int64
+
+	if err := env.Store.DB().QueryRowContext(t.Context(), "SELECT job_id FROM plugin_submissions WHERE id = ?", id).Scan(&jobID); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := env.Store.DB().ExecContext(t.Context(), "UPDATE plugin_submissions SET check_state = 'checking' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateWaitingReview || len(got.Archives) != 3 {
+		t.Fatalf("checking resumes after its claim was saved: %+v", got)
+	}
+
+	checked := make([]jobs.CheckedArchive, 0, len(jobs.ArchiveTargets))
+
+	for _, target := range jobs.ArchiveTargets {
+		checked = append(checked, jobs.CheckedArchive{Target: target, Bytes: fixture.bytes[target]})
+	}
+
+	if err := env.jobs.KeepCheckedArchives(t.Context(), jobID, checked); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := env.Store.DB().ExecContext(t.Context(), "UPDATE plugin_submissions SET check_state = 'checking' WHERE id = ?", id); err != nil {
+		t.Fatal(err)
+	}
+
+	for range 2 {
+		if err := env.svc.Settle(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateWaitingReview || len(got.Archives) != 3 {
+		t.Fatalf("checking resumes after files were kept and settles once: %+v", got)
 	}
 }
 
@@ -892,7 +1636,7 @@ func TestASubmissionThatIsSettledWhileAnotherIsMadeSendsItsLetterOnce(t *testing
 	}
 }
 
-func TestThePageShowsEveryStateAndNeverCallsABuiltSubmissionWaitingForReview(t *testing.T) {
+func TestThePageShowsCheckingAndWaitingForReview(t *testing.T) {
 	env := newSubmitEnv(t, func(o *Options, _ *jobs.Options) { o.SubmissionsPerDay = 50 })
 	plugin := env.register(t, 1, "sample-widget")
 	pageOf := func(id int64) (int, string) {
@@ -912,16 +1656,38 @@ func TestThePageShowsEveryStateAndNeverCallsABuiltSubmissionWaitingForReview(t *
 
 	env.succeed(t, "built fine")
 
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
 	_, body = pageOf(queued)
 
-	for _, want := range []string{"Built", "aarch64", "mipsel", testCommit, "cannot check or approve", "built fine", "Cancel this submission"} {
+	for _, want := range []string{"Waiting for approval", "aarch64", "mipsel", testCommit, "nothing will happen for now", "built fine", "Cancel this submission"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("the built page lacks %q", want)
 		}
 	}
 
-	if strings.Contains(body, "http-equiv") || strings.Contains(strings.ToLower(body), "waiting for review") || strings.Contains(body, "<script") {
-		t.Fatal("a final page does not reload, does not promise a review and has no script")
+	if strings.Contains(body, "http-equiv") || strings.Contains(body, "<script") {
+		t.Fatal("a waiting page does not reload and has no script")
+	}
+
+	resp, list := env.Do(t, http.MethodGet, fmt.Sprintf("/plugins/%d", plugin), nil)
+
+	if resp.StatusCode != http.StatusOK || !strings.Contains(list, "Open submission:") ||
+		!strings.Contains(list, fmt.Sprintf(`href="/plugins/%d/submissions/%d"`, plugin, queued)) {
+		t.Fatal("the plugin page keeps a waiting submission in its open list")
+	}
+
+	values := registrationValues("", "", "", "")
+
+	values.Set("tag", "v1.0.1")
+
+	resp, list = env.PostForm(t, fmt.Sprintf("/plugins/%d/submissions", plugin), values)
+
+	if resp.StatusCode != http.StatusConflict || !strings.Contains(list, "already has an open submission") ||
+		!strings.Contains(list, fmt.Sprintf(`href="/plugins/%d/submissions/%d"`, plugin, queued)) {
+		t.Fatal("a waiting submission stays open and is linked when another one is refused")
 	}
 
 	if err := env.svc.cancel(t.Context(), 1, plugin, queued); err != nil {
@@ -930,22 +1696,22 @@ func TestThePageShowsEveryStateAndNeverCallsABuiltSubmissionWaitingForReview(t *
 
 	failed := env.submit(t, 1, plugin, "v2")
 
-	env.fail(t, jobs.CodeLockfileMissing, "")
+	env.fail(t, jobs.CodeCheckLockfileMissing, "")
 
 	_, body = pageOf(failed)
 
-	if !strings.Contains(body, "Failed") || !strings.Contains(body, "pnpm-lock.yaml") || strings.Contains(body, "Cancel this submission") {
+	if !strings.Contains(body, "Archives not accepted") || !strings.Contains(body, "mndw zip --target all") || strings.Contains(body, "Cancel this submission") {
 		t.Fatalf("a failed page says why and what to do, and cannot be canceled")
 	}
 
 	_, body = pageOf(queued)
 
-	if !strings.Contains(body, "Canceled") || !strings.Contains(body, "You can submit this tag or another one") ||
+	if !strings.Contains(body, "Canceled") || !strings.Contains(body, "You can submit again") ||
 		strings.Contains(body, "What happened") || strings.Contains(body, "being stopped") {
 		t.Fatal("a canceled page says so, says what is next, and has no reason block and no stopping note")
 	}
 
-	resp, list := env.Do(t, http.MethodGet, fmt.Sprintf("/plugins/%d", plugin), nil)
+	resp, list = env.Do(t, http.MethodGet, fmt.Sprintf("/plugins/%d", plugin), nil)
 
 	if resp.StatusCode != http.StatusOK || !strings.Contains(list, "v1") || !strings.Contains(list, "v2") {
 		t.Fatal("the plugin page lists the submissions")

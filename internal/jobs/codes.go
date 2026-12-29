@@ -72,8 +72,6 @@ const (
 	CodeCheckTimeLimit Code = "check-time-limit"
 	// CodeCheckArchiveInvalid: an archive did not match the catalog entry's manifest.
 	CodeCheckArchiveInvalid Code = "check-archive-invalid"
-	// CodeCheckArchiveHash: archive bytes did not match the entry's size or SHA-256.
-	CodeCheckArchiveHash Code = "check-archive-hash"
 	// CodeCheckNameMismatch: the archive name does not match the registered plugin name.
 	CodeCheckNameMismatch Code = "check-name-mismatch"
 	// CodeCheckVersionNotNew: the version is not higher than the last waiting or approved version at its level.
@@ -111,7 +109,6 @@ var failureCodes = map[Code]bool{
 	CodeCheckLockfileMissing: true,
 	CodeCheckTimeLimit:       true,
 	CodeCheckArchiveInvalid:  true,
-	CodeCheckArchiveHash:     true,
 	CodeCheckNameMismatch:    true,
 	CodeCheckVersionNotNew:   true,
 	CodeCheckTagMoved:        true,

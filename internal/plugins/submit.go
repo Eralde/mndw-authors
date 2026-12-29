@@ -33,12 +33,14 @@ var (
 type SubmissionState string
 
 const (
-	StateQueued   SubmissionState = "queued"
-	StateFetching SubmissionState = "fetching"
-	StateBuilding SubmissionState = "building"
-	StateBuilt    SubmissionState = "built"
-	StateFailed   SubmissionState = "failed"
-	StateCanceled SubmissionState = "canceled"
+	StateQueued        SubmissionState = "queued"
+	StateFetching      SubmissionState = "fetching"
+	StateBuilding      SubmissionState = "building"
+	StateChecking      SubmissionState = "checking"
+	StateWaitingReview SubmissionState = "waiting-review"
+	StateFailed        SubmissionState = "failed"
+	StateCheckFailed   SubmissionState = "check-failed"
+	StateCanceled      SubmissionState = "canceled"
 )
 
 // tagAgain says, for every code a build can fail with, whether the same tag may be submitted again. A failure that
@@ -71,46 +73,53 @@ var tagAgain = map[jobs.Code]bool{
 	jobs.CodeBuildNoArchive:       false,
 	jobs.CodeArchivesTooLarge:     false,
 	jobs.CodeCheckInvalid:         false,
-	jobs.CodeCheckError:           false,
+	jobs.CodeCheckError:           true,
 	jobs.CodeCheckLockfileMissing: false,
-	jobs.CodeCheckTimeLimit:       false,
 	jobs.CodeCheckArchiveInvalid:  false,
-	jobs.CodeCheckArchiveHash:     false,
 	jobs.CodeCheckNameMismatch:    false,
 	jobs.CodeCheckVersionNotNew:   false,
 	jobs.CodeCheckTagMoved:        false,
+	jobs.CodeCheckTimeLimit:       true,
 }
 
 // stateOf reads the state from the job. The submission's outcome decides only what the job cannot say: a build that
 // succeeded and was then canceled by the author. A failed job is failed (or canceled) whether or not the outcome has
 // been written yet, so a page never waits for the settling.
-func stateOf(outcome string, job jobs.State, stage jobs.Stage, code jobs.Code) SubmissionState {
+func stateOf(outcome, checkState string, job jobs.State, stage jobs.Stage, code jobs.Code) SubmissionState {
 	switch {
 	case outcome == outcomeCanceled:
 		return StateCanceled
 	case job == jobs.StateFailed && code == jobs.CodeCanceled:
 		return StateCanceled
+	case checkState == checkFailed || (job == jobs.StateFailed && checkCode(code)):
+		return StateCheckFailed
+	case checkState == "waiting-review":
+		return StateWaitingReview
 	case job == jobs.StateFailed || outcome == outcomeFailed:
 		return StateFailed
 	case job == jobs.StateQueued:
 		return StateQueued
 	case job == jobs.StateRunning && stage == jobs.StageBuilding:
 		return StateBuilding
+	case job == jobs.StateRunning && stage == jobs.StageChecking:
+		return StateChecking
 	case job == jobs.StateRunning:
 		return StateFetching
+	case job == jobs.StateSucceeded:
+		return StateChecking
 	}
 
-	return StateBuilt
+	return StateFailed
 }
 
 // Live says that the build is still going on, so a page reloads itself.
 func (s SubmissionState) Live() bool {
-	return s == StateQueued || s == StateFetching || s == StateBuilding
+	return s == StateQueued || s == StateFetching || s == StateBuilding || s == StateChecking
 }
 
 // Open says that the submission still holds its plugin: nobody else can start one.
 func (s SubmissionState) Open() bool {
-	return s.Live() || s == StateBuilt
+	return s.Live() || s == StateWaitingReview
 }
 
 // SubmissionRow is a line of the list on the plugin's page.
@@ -219,7 +228,17 @@ func (s *Service) submit(ctx context.Context, accountID, pluginID int64, tag, la
 			return err
 		}
 
-		jobID, err := s.jobs.EnqueueIn(ctx, tx, jobs.Request{SourceURL: plugin.SourceURL, Tag: tag, Folder: plugin.Folder})
+		previous, err := previousJob(ctx, tx, plugin.Name)
+		if err != nil {
+			return err
+		}
+
+		jobID, err := s.jobs.EnqueueIn(ctx, tx, jobs.Request{
+			SourceURL:     plugin.SourceURL,
+			Tag:           tag,
+			Folder:        plugin.Folder,
+			PreviousJobID: previous,
+		})
 		if err != nil {
 			return err
 		}
@@ -264,6 +283,24 @@ func (s *Service) submit(ctx context.Context, accountID, pluginID int64, tag, la
 	return id, nil
 }
 
+func previousJob(ctx context.Context, tx *sql.Tx, name string) (int64, error) {
+	var id int64
+	err := tx.QueryRowContext(ctx,
+		`SELECT job_id FROM plugin_submissions WHERE plugin_name = ? AND check_state = 'approved'
+		ORDER BY id DESC LIMIT 1`,
+		name,
+	).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+
+	if err != nil {
+		return 0, fmt.Errorf("plugins: find the last approved build: %w", err)
+	}
+
+	return id, nil
+}
+
 // requireNoOpenSubmission refuses while the plugin has a submission that is not closed.
 func requireNoOpenSubmission(ctx context.Context, tx *sql.Tx, pluginID int64) error {
 	var open int
@@ -293,7 +330,7 @@ func (s *Service) checkSubmittable(ctx context.Context, tx *sql.Tx, accountID in
 	// fault and the tag is free again.
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT j.error_code FROM plugin_submissions s JOIN build_jobs j ON j.id = s.job_id
+		`SELECT COALESCE(NULLIF(s.check_code, ''), j.error_code) FROM plugin_submissions s JOIN build_jobs j ON j.id = s.job_id
 		WHERE s.registration_id = ? AND s.tag = ? AND s.outcome = ? AND s.source_url = ? AND s.folder = ?`,
 		plugin.ID,
 		tag,
@@ -349,15 +386,19 @@ func (s *Service) settleIn(ctx context.Context, tx *sql.Tx, pluginID int64) ([]e
 	rows, err := tx.QueryContext(
 		ctx,
 		`UPDATE plugin_submissions
-		SET outcome = CASE (SELECT error_code FROM build_jobs WHERE id = job_id) WHEN ? THEN ? ELSE ? END, closed_at = ?
+		SET outcome = CASE (SELECT error_code FROM build_jobs WHERE id = job_id) WHEN ? THEN ? ELSE ? END, closed_at = ?,
+			check_state = CASE WHEN (SELECT error_code FROM build_jobs WHERE id = job_id) LIKE 'check-%' THEN ? ELSE check_state END,
+			check_code = CASE WHEN (SELECT error_code FROM build_jobs WHERE id = job_id) LIKE 'check-%'
+				THEN (SELECT error_code FROM build_jobs WHERE id = job_id) ELSE check_code END
 		WHERE outcome IS NULL AND (? = 0 OR registration_id = ?)
 			AND job_id IN (SELECT id FROM build_jobs WHERE state = 'failed')
 		RETURNING id, account_id, COALESCE(registration_id, 0), lang, plugin_name, tag, outcome,
-			(SELECT error_code FROM build_jobs WHERE id = job_id)`,
+			COALESCE(NULLIF(check_code, ''), (SELECT error_code FROM build_jobs WHERE id = job_id))`,
 		string(jobs.CodeCanceled),
 		outcomeCanceled,
 		outcomeFailed,
 		s.clock.Now().UTC().UnixMicro(),
+		checkFailed,
 		pluginID,
 		pluginID,
 	)
@@ -411,6 +452,10 @@ func (s *Service) Settle(ctx context.Context) error {
 	}
 
 	s.sendEnded(ctx, closed)
+
+	if err := s.checkReady(ctx); err != nil {
+		return err
+	}
 
 	return nil
 }
@@ -496,7 +541,7 @@ func (s *Service) cancel(ctx context.Context, accountID, pluginID, id int64) err
 func (s *Service) listSubmissions(ctx context.Context, pluginID int64) ([]SubmissionRow, error) {
 	rows, err := s.db.DB().QueryContext(
 		ctx,
-		`SELECT s.id, s.tag, s.created_at, COALESCE(s.outcome, ''), j.state, j.stage, j.error_code
+		`SELECT s.id, s.tag, s.created_at, COALESCE(s.outcome, ''), s.check_state, j.state, j.stage, j.error_code
 		FROM plugin_submissions s JOIN build_jobs j ON j.id = s.job_id
 		WHERE s.registration_id = ? ORDER BY s.id DESC LIMIT ?`,
 		pluginID,
@@ -512,16 +557,16 @@ func (s *Service) listSubmissions(ctx context.Context, pluginID int64) ([]Submis
 
 	for rows.Next() {
 		var (
-			row                               SubmissionRow
-			created                           int64
-			outcome, jobState, stage, jobCode string
+			row                                           SubmissionRow
+			created                                       int64
+			outcome, checkState, jobState, stage, jobCode string
 		)
 
-		if err = rows.Scan(&row.ID, &row.Tag, &created, &outcome, &jobState, &stage, &jobCode); err != nil {
+		if err = rows.Scan(&row.ID, &row.Tag, &created, &outcome, &checkState, &jobState, &stage, &jobCode); err != nil {
 			return nil, fmt.Errorf("plugins: read a submission: %w", err)
 		}
 
-		row.State = stateOf(outcome, jobs.State(jobState), jobs.Stage(stage), jobs.Code(jobCode))
+		row.State = stateOf(outcome, checkState, jobs.State(jobState), jobs.Stage(stage), jobs.Code(jobCode))
 		row.CreatedLabel = timeLabel(time.UnixMicro(created))
 		list = append(list, row)
 	}
@@ -537,17 +582,18 @@ func (s *Service) listSubmissions(ctx context.Context, pluginID int64) ([]Submis
 // whose name is no longer held and a missing one answer alike: ErrNotFound.
 func (s *Service) submission(ctx context.Context, accountID, pluginID, id int64) (Submission, error) {
 	var (
-		sub     Submission
-		jobID   int64
-		created int64
-		closed  sql.NullInt64
-		outcome string
+		sub                       Submission
+		jobID                     int64
+		created                   int64
+		closed                    sql.NullInt64
+		outcome                   string
+		checkState, checkCodeText string
 	)
 
 	err := s.db.DB().QueryRowContext(
 		ctx,
 		`SELECT s.id, plugin_registrations.id, s.plugin_name, s.source_url, s.folder, s.license, s.tag, s.job_id, s.created_at,
-			COALESCE(s.outcome, ''), s.closed_at
+			COALESCE(s.outcome, ''), s.check_state, s.check_code, s.closed_at
 		FROM plugin_submissions s JOIN plugin_registrations ON plugin_registrations.id = s.registration_id
 		WHERE s.id = ? AND plugin_registrations.id = ? AND plugin_registrations.account_id = ? AND `+liveRows,
 		id,
@@ -555,7 +601,7 @@ func (s *Service) submission(ctx context.Context, accountID, pluginID, id int64)
 		accountID,
 		s.cutoff(),
 	).Scan(&sub.ID, &sub.PluginID, &sub.PluginName, &sub.SourceURL, &sub.Folder, &sub.License, &sub.Tag, &jobID, &created,
-		&outcome, &closed)
+		&outcome, &checkState, &checkCodeText, &closed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Submission{}, ErrNotFound
 	}
@@ -569,9 +615,16 @@ func (s *Service) submission(ctx context.Context, accountID, pluginID, id int64)
 		return Submission{}, fmt.Errorf("plugins: read the job of a submission: %w", err)
 	}
 
-	sub.State = stateOf(outcome, job.State, job.Stage, job.ErrorCode)
+	sub.State = stateOf(outcome, checkState, job.State, job.Stage, job.ErrorCode)
 
-	if sub.State == StateFailed {
+	switch sub.State {
+	case StateCheckFailed:
+		if checkCodeText == "" {
+			checkCodeText = string(job.ErrorCode)
+		}
+
+		sub.Code = jobs.Code(checkCodeText)
+	case StateFailed:
 		sub.Code = job.ErrorCode
 	}
 
@@ -600,7 +653,7 @@ func (s *Service) submission(ctx context.Context, accountID, pluginID, id int64)
 		return sub, nil
 	}
 
-	if sub.State == StateBuilt {
+	if sub.State == StateWaitingReview {
 		sub.Archives, err = s.archives(ctx, jobID)
 		if err != nil {
 			return Submission{}, err
