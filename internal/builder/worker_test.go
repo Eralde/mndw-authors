@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -525,19 +526,45 @@ func TestResultPartsOfTheArchivesGoInTheFixedOrder(t *testing.T) {
 	}
 }
 
-// The upload of the result can take longer than the lease. The service's clock runs ten times faster than the test's:
-// the lease of one second is gone after a tenth of a second without a heartbeat, and the result takes three times that.
-// The job is done all the same, because the heartbeat goes on until the result is sent.
+// The upload of the result can take longer than the lease. The service's clock is moved by the test: while the result
+// is being received, the clock goes half a lease ahead six times, so the upload takes three leases. The job is done all
+// the same, because the heartbeat goes on until the result is sent. The clock moves only after a heartbeat that began
+// after the last move has been answered, so a slow machine cannot end the lease between two of them.
 func TestASlowUploadOfTheResultKeepsTheLease(t *testing.T) {
+	// moved is the service's time after the last move of the clock. A heartbeat that began at or after it was handled
+	// after that move, and the lease it renewed is counted from there.
+	var moved, fresh atomic.Int64
+
 	s := newStandWith(t, standOptions{
 		leaseTTL: time.Second,
 		wrap: func(next http.Handler, fake *clock.Fake) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasSuffix(r.URL.Path, "/result") {
-					for range 30 {
-						time.Sleep(10 * time.Millisecond)
+				if strings.HasSuffix(r.URL.Path, "/progress") {
+					began := fake.Now().UnixNano()
 
-						fake.Advance(100 * time.Millisecond)
+					next.ServeHTTP(w, r)
+
+					if began >= moved.Load() {
+						fresh.Add(1)
+					}
+
+					return
+				}
+
+				if strings.HasSuffix(r.URL.Path, "/result") {
+					for range 6 {
+						seen := fresh.Load()
+
+						for deadline := time.Now().Add(3 * time.Second); fresh.Load() == seen; time.Sleep(5 * time.Millisecond) {
+							if time.Now().After(deadline) {
+								t.Error("no heartbeat while the result is sent")
+
+								return
+							}
+						}
+
+						moved.Store(fake.Now().Add(500 * time.Millisecond).UnixNano())
+						fake.Advance(500 * time.Millisecond)
 					}
 				}
 
