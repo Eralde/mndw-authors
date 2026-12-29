@@ -570,6 +570,42 @@ func TestAFirstVersionListsWhatThePluginAsksFor(t *testing.T) {
 	mustNotContain(t, body, "/files/patch")
 }
 
+func TestThePageReadsTheManifestByItsExactKey(t *testing.T) {
+	e := newEnv(t, webtest.WithAccount(admin))
+
+	e.account(t, 2, "Alice")
+
+	// The archive check reads "manifest" and ignores the key in another case. The page must show the same manifest,
+	// whichever key comes last.
+	for name, text := range map[string]string{
+		"other case last":  `{"version":"1.0.0","mndw":"0.8","manifest":` + plainManifest + `,"Manifest":` + wideManifest + `,"archives":{}}`,
+		"other case first": `{"version":"1.0.0","mndw":"0.8","MANIFEST":` + wideManifest + `,"manifest":` + plainManifest + `,"archives":{}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := e.submission(t, subSpec{Version: name, Job: e.job(t, jobSpec{Entry: text, Archives: map[string]string{"": "z"}})})
+
+			_, body := e.get(t, fmt.Sprintf("/admin/submissions/%d", id))
+
+			mustContain(t, body, "What the plugin asks for")
+			mustNotContain(t, body, "events:wan", "health", "The manifest of this version could not be read")
+		})
+	}
+}
+
+func TestAnEntryWithARepeatedKeyIsNotShown(t *testing.T) {
+	e := newEnv(t, webtest.WithAccount(admin))
+
+	e.account(t, 2, "Alice")
+
+	text := `{"version":"1.0.0","mndw":"0.8","manifest":` + wideManifest + `,"manifest":` + plainManifest + `,"archives":{}}`
+	id := e.submission(t, subSpec{Job: e.job(t, jobSpec{Entry: text, Archives: map[string]string{"": "z"}})})
+
+	_, body := e.get(t, fmt.Sprintf("/admin/submissions/%d", id))
+
+	mustContain(t, body, "The manifest of this version could not be read")
+	mustNotContain(t, body, "events:wan")
+}
+
 func TestAFileThatCannotBeReadNeverBreaksThePage(t *testing.T) {
 	huge := entry(plainManifest) + strings.Repeat(" ", jobs.MaxEntryBytes)
 

@@ -18,6 +18,7 @@ import (
 	"github.com/eralde/mndw-authors/internal/jobs"
 	"github.com/eralde/mndw-authors/internal/plugins"
 	"github.com/eralde/mndw-authors/internal/web"
+	"github.com/eralde/mndw/daemon/contracts-go/jsondoc"
 	"github.com/eralde/mndw/daemon/contracts-go/manifest"
 )
 
@@ -428,19 +429,23 @@ func (s *Service) manifestOf(ctx context.Context, jobID int64) (*manifest.Manife
 		return nil, err
 	}
 
-	var entry struct {
-		Manifest json.RawMessage `json:"manifest"`
-	}
-
 	if len(raw) > jobs.MaxEntryBytes {
 		return nil, errors.New("the entry is over its size limit")
 	}
 
-	if err = json.Unmarshal(raw, &entry); err != nil {
+	// A struct would also match "Manifest" and "MANIFEST"; the archive check and the repository's parser read the
+	// exact key "manifest", and the page must show what they built and checked.
+	if err = jsondoc.Check(raw); err != nil {
+		return nil, errors.New("the entry is not valid JSON")
+	}
+
+	fields := map[string]json.RawMessage{}
+
+	if err = json.Unmarshal(raw, &fields); err != nil {
 		return nil, errors.New("the entry is not JSON")
 	}
 
-	m, err := manifest.Validate(entry.Manifest)
+	m, err := manifest.Validate(fields["manifest"])
 	if err != nil {
 		// The validator's words hold the author's text: the log gets the plain fact.
 		return nil, errors.New("the manifest is not valid")

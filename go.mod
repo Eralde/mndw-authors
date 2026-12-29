@@ -3,7 +3,7 @@ module github.com/eralde/mndw-authors
 go 1.26.0
 
 require (
-	github.com/eralde/mndw/daemon/contracts-go v0.0.0-20261228081010-5c00edc5149e
+	github.com/eralde/mndw/daemon/contracts-go v0.0.0-20261229141526-9846b3c7a39c
 	golang.org/x/crypto v0.62.0
 	golang.org/x/text v0.45.0
 	modernc.org/sqlite v1.64.0

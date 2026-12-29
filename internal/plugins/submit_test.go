@@ -778,6 +778,59 @@ func TestCheckRejectsAnEntryWithAnUnknownArchiveTarget(t *testing.T) {
 	}
 }
 
+func TestCheckReadsTheManifestByItsExactKey(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	entry := map[string]json.RawMessage{}
+
+	if err := json.Unmarshal(fixture.entry, &entry); err != nil {
+		t.Fatal(err)
+	}
+
+	// The review page reads "manifest" and nothing else: a key in another case must not change what is checked.
+	entry["Manifest"] = json.RawMessage(`{"manifestVersion":1,"name":"other-widget"}`)
+
+	var err error
+
+	fixture.entry, err = json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err = env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateWaitingReview {
+		t.Fatalf("the key in another case is ignored and the manifest is checked: %+v", got)
+	}
+}
+
+func TestCheckRefusesAnEntryWithARepeatedKey(t *testing.T) {
+	env := newSubmitEnv(t)
+	plugin := env.register(t, 1, "sample-widget")
+	id := env.submit(t, 1, plugin, "v1.0.0")
+	fixture := checkedArchives(t, "sample-widget", "1.0.0", "0.8", jobs.ArchiveTargets)
+
+	// The second "manifest" is what a map keeps; the first is what a person reads in the file.
+	fixture.entry = append([]byte(`{"manifest":{"manifestVersion":1,"name":"other-widget"},`), fixture.entry[1:]...)
+
+	env.finishSuccess(t, "", testCommit, "1.0.0", fixture.entry, fixture.bytes)
+
+	if err := env.svc.Settle(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := env.state(t, 1, plugin, id); got.State != StateCheckFailed || got.Code != jobs.CodeCheckInvalid {
+		t.Fatalf("an entry that writes a key twice is refused: %+v", got)
+	}
+}
+
 func TestCheckRejectsAnotherPluginName(t *testing.T) {
 	env := newSubmitEnv(t)
 	plugin := env.register(t, 1, "sample-widget")

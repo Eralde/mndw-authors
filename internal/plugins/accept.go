@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/eralde/mndw-authors/internal/jobs"
+	"github.com/eralde/mndw/daemon/contracts-go/jsondoc"
 	"github.com/eralde/mndw/daemon/contracts-go/repository"
 )
 
@@ -304,6 +305,12 @@ func (s *Service) validateSubmission(ctx context.Context, sub checkedSubmission)
 }
 
 func parseVersionEntry(raw []byte, sub checkedSubmission) (repository.Version, error) {
+	// Decoding into a map keeps the last of a repeated key, so what the page shows and what is built from the entry
+	// could differ from what the author wrote first.
+	if err := jsondoc.Check(raw); err != nil {
+		return repository.Version{}, fmt.Errorf("entry is not valid JSON: %w", err)
+	}
+
 	fields := map[string]json.RawMessage{}
 
 	if err := json.Unmarshal(raw, &fields); err != nil || len(fields) == 0 {
